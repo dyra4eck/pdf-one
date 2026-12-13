@@ -36,6 +36,12 @@ jobs:
       - name: Check PDF.js image removal
         run: node scripts/probe-image-filter.mjs
 
+      - name: Install Chromium for Playwright
+        run: npx --no-install playwright install --no-shell chromium
+
+      - name: Test extension in Chromium
+        run: npm run test:e2e
+
       - name: Package extension
         id: package
         run: |
