@@ -29,7 +29,14 @@ try {
   }).promise;
   const rgba = [...canvasContext.getImageData(20, 20, 1, 1).data];
   console.log({ index, calls, rgba });
-  assert.deepEqual(rgba, [255, 255, 255, 255], 'Expected white background after image removal');
+  // Only the known PDF.js failure gets a distinct status for CI.
+  if (calls === 0 && rgba.join(',') === '255,0,0,255') {
+    console.error('PDF.js ignored operationsFilter and retained the red image');
+    process.exitCode = 2;
+  } else {
+    assert.ok(calls > 0, 'Expected PDF.js to call operationsFilter');
+    assert.deepEqual(rgba, [255, 255, 255, 255], 'Expected white background after image removal');
+  }
 } finally {
   await doc.destroy();
 }

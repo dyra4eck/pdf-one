@@ -33,3 +33,13 @@ bash scripts/verify.sh
 - `dist/` и `artifacts/` создаются локально и исключены из Git.
 
 См. [план CI и оценку рисков](docs/review.md), [лицензию репозитория](LICENSE) и [условия распространения DejaVu](public/fonts/DEJAVU-FONT-LICENSE.txt).
+
+## GitHub Actions
+
+[PDF.ONE CI](https://github.com/dyra4eck/pdf-one/actions/workflows/ci.yml) запускается при push в `main`, при pull request в `main` и вручную через **Actions → PDF.ONE CI → Run workflow**.
+
+После успешной проверки скачайте `pdf-one-<версия>-<8 символов SHA>.zip` в разделе **Artifacts** выбранного запуска. Срок хранения составляет 7 дней. Контрольная сумма SHA-256 указана в сводке запуска. Распакуйте ZIP и загрузите папку с `manifest.json` в браузере.
+
+Для локальной упаковки после `bash scripts/verify.sh` выполните `python3 scripts/package.py` из корня Git-репозитория (Python 3.9+). Имя ZIP содержит SHA текущего HEAD, даже если локально есть незакоммиченные правки.
+
+Диагностика `node scripts/probe-image-filter.mjs` выполняется отдельным шагом. Код 2 означает известный случай, когда PDF.js пропускает фильтр и оставляет красное изображение. CI выводит предупреждение и сохраняет тестовую сборку. Другие ошибки диагностики останавливают сборку. Для релиза нужен код 0. Автоматическая публикация отключена.
