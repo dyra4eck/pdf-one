@@ -1,6 +1,7 @@
 export type Pt = { x: number; y: number };
 export type Stroke = { page: number; points: Pt[]; color: string; width: number; opacity?: number };
 export type TextEdit = {
+  underline?: boolean;
   page: number;
   index: number;
   oldText: string;
@@ -19,6 +20,10 @@ export type TextEdit = {
   verticalRules?: number[];
 };
 export type AddedText = {
+  fontFamily?: TextEdit['fontFamily'];
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
   page: number;
   text: string;
   x: number;

@@ -1,7 +1,9 @@
+import { useTheme } from '../theme';
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import '../styles/shared.css';
 function Popup() {
+  useTheme();
   const [message, setMessage] = React.useState('');
   async function openLocal() {
     await chrome.tabs.create({ url: chrome.runtime.getURL('editor.html') });
