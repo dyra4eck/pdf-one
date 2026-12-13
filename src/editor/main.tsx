@@ -1,3 +1,6 @@
+import { Icon } from './Icon';
+import { useTheme } from '../theme';
+import { defaultStyle, fontCss, mask, pageText, paintText, type Style } from './typography';
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import * as pdfjs from 'pdfjs-dist';
@@ -8,6 +11,11 @@ import { exportPdf } from './export';
 import '../styles/shared.css';
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+const fontOptions = {
+  standardFontDataUrl: chrome.runtime.getURL('standard_fonts/'),
+  useSystemFonts: false,
+};
+
 import type {
   Pt,
   Stroke,
@@ -22,13 +30,13 @@ import type {
 import { detectRules } from './tableRules';
 const clamp = (n: number, a: number, b: number) => Math.max(a, Math.min(b, n));
 function Editor() {
-  const [theme, setTheme] = React.useState<'dark' | 'light'>(
-    () => (localStorage.getItem('pdfone-theme') as 'dark' | 'light') || 'dark',
-  );
-  React.useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem('pdfone-theme', theme);
-  }, [theme]);
+  const { mode, theme, changeMode } = useTheme();
+  const [format, setFormat] = React.useState<Style>(defaultStyle);
+  const [rendered, setRendered] = React.useState<{
+    state: PdfState;
+    n: number;
+    scale: number;
+  } | null>(null);
   const [pdf, setPdf] = React.useState<PdfState | null>(null),
     [pageNo, setPageNo] = React.useState(1),
     [pageCount, setPageCount] = React.useState(0),
@@ -46,6 +54,7 @@ function Editor() {
     [fontSize, setFontSize] = React.useState(14),
     [textValue, setTextValue] = React.useState(''),
     [editing, setEditing] = React.useState<TextEdit | null>(null),
+    [textIndex, setTextIndex] = React.useState<number | null>(null),
     [newTextPoint, setNewTextPoint] = React.useState<Pt | null>(null);
   const [thumbUrls, setThumbUrls] = React.useState<string[]>([]),
     [dragPage, setDragPage] = React.useState<number | null>(null);
@@ -75,6 +84,9 @@ function Editor() {
     } | null>(null),
     [undoStack, setUndoStack] = React.useState<
       Array<{
+        pdf: PdfState | null;
+        pageNo: number;
+        pageCount: number;
         strokes: Stroke[];
         highlights: any[];
         texts: AddedText[];
@@ -83,7 +95,8 @@ function Editor() {
         maskedImages: string[];
       }>
     >([]);
-  const thumbOverridesRef = React.useRef<Record<number, string>>({}),
+  const [redoStack, setRedoStack] = React.useState<typeof undoStack>([]);
+  const newInputRef = React.useRef<HTMLTextAreaElement>(null),
     fileRef = React.useRef<HTMLInputElement>(null),
     imageRef = React.useRef<HTMLInputElement>(null),
     mergeRef = React.useRef<HTMLInputElement>(null),
@@ -93,52 +106,23 @@ function Editor() {
     viewportRef = React.useRef<any>(null),
     textItemsRef = React.useRef<TextItem[]>([]),
     editInputRef = React.useRef<HTMLTextAreaElement>(null),
-    currentPdfRef = React.useRef<PdfState | null>(null);
-  React.useEffect(() => {
-    currentPdfRef.current = pdf;
-  }, [pdf]);
-  React.useEffect(() => {
-    let cancelled = false;
-    if (!pdf) {
-      setThumbUrls([]);
-      return;
-    }
-    (async () => {
-      try {
-        const doc = await pdfjs.getDocument({ data: pdf.bytes.slice() }).promise;
-        const urls: string[] = [];
-        for (let n = 1; n <= doc.numPages; n++) {
-          if (cancelled) break;
-          const page = await doc.getPage(n);
-          const vp = page.getViewport({ scale: 0.22 });
-          const c = document.createElement('canvas');
-          c.width = Math.ceil(vp.width);
-          c.height = Math.ceil(vp.height);
-          await page.render({ canvas: c, viewport: vp }).promise;
-          urls.push(c.toDataURL('image/jpeg', 0.72));
-        }
-        if (!cancelled) setThumbUrls(urls.map((url, i) => thumbOverridesRef.current[i] || url));
-        await doc.destroy();
-      } catch (e) {
-        console.warn('Не удалось создать миниатюры страниц', e);
-      }
-    })();
-    return () => {
-      cancelled = true;
+    editsToSaveRef = React.useRef<TextEdit[]>([]);
+  function snapshot() {
+    return {
+      pdf,
+      pageNo,
+      pageCount,
+      strokes,
+      highlights,
+      texts: addedTexts,
+      images: addedImages,
+      edits: editsToSaveRef.current,
+      maskedImages: maskedImageKeys,
     };
-  }, [pdf]);
+  }
   function remember() {
-    setUndoStack((s) => [
-      ...s.slice(-29),
-      {
-        strokes,
-        highlights,
-        texts: addedTexts,
-        images: addedImages,
-        edits: editsToSaveRef.current.slice(),
-        maskedImages: maskedImageKeys.slice(),
-      },
-    ]);
+    setRedoStack([]);
+    setUndoStack((s) => [...s.slice(-29), snapshot()]);
   }
   function toPdf(clientX: number, clientY: number): Pt {
     const r = pageCanvas.current!.getBoundingClientRect();
@@ -153,7 +137,7 @@ function Editor() {
   const renderSequence = React.useRef(0);
   async function renderPage(state: PdfState, n: number, keys = maskedImageKeys) {
     const sequence = ++renderSequence.current;
-    const task = pdfjs.getDocument({ data: state.bytes.slice() });
+    const task = pdfjs.getDocument({ ...fontOptions, data: state.bytes.slice() });
     const doc = await task.promise;
     try {
       const page = await doc.getPage(n);
@@ -164,7 +148,14 @@ function Editor() {
       buffer.width = Math.ceil(vp.width);
       buffer.height = Math.ceil(vp.height);
       const images = await renderFiltered(page, buffer, vp, keys, pdfjs.OPS);
-      const tc = await page.getTextContent();
+      const items = await pageText(page, pdfjs.OPS);
+      await Promise.all(
+        ['PDF Serif', 'PDF Sans'].flatMap((family) =>
+          ['', 'bold ', 'italic ', 'bold italic '].map((style) =>
+            document.fonts.load(style + '14px "' + family + '"'),
+          ),
+        ),
+      );
       const c = pageCanvas.current;
       if (!c || sequence !== renderSequence.current) return;
       viewportRef.current = vp;
@@ -175,30 +166,8 @@ function Editor() {
       c.getContext('2d')!.drawImage(buffer, 0, 0);
       buffer.width = buffer.height = 1;
       setDetectedImages((v) => [...v.filter((im) => im.page !== n), ...images]);
-      const styles = tc.styles;
-      textItemsRef.current = tc.items
-        .filter((x) => 'str' in x)
-        .filter((x) => x.str.trim())
-        .map((x) => {
-          const name = String(x.fontName || '');
-          const style = styles[x.fontName] || {};
-          const family = /sans/i.test(String(style.fontFamily || ''))
-            ? 'sans-serif'
-            : /times|serif|roman|georgia|garamond/i.test(name + ' ' + (style.fontFamily || ''))
-              ? 'serif'
-              : 'sans-serif';
-          return {
-            str: x.str,
-            transform: x.transform,
-            width: x.width,
-            height: x.height,
-            fontName: name,
-            fontFamily: family,
-            bold: /bold|black|heavy|demi/i.test(name),
-            italic: /italic|oblique/i.test(name),
-          };
-        });
-      drawOverlay();
+      textItemsRef.current = items;
+      setRendered({ state, n, scale });
     } finally {
       await doc.destroy();
     }
@@ -207,9 +176,9 @@ function Editor() {
     const base = pageCanvas.current;
     if (!base || ed.page !== pageNo || !viewportRef.current)
       return { horizontal: [] as number[], vertical: [] as number[] };
-    const pad = Math.max(1.2, ed.fontSize * 0.1);
-    const a = toScreen(ed.x - pad, ed.y + ed.fontSize * 1.02),
-      b = toScreen(ed.x + ed.w + pad, ed.y - ed.fontSize * 0.38);
+    const box = mask(ed);
+    const a = toScreen(box.x, box.y + box.height),
+      b = toScreen(box.x + box.width, box.y);
     const x0 = clamp(Math.floor(Math.min(a[0], b[0])), 0, base.width - 1),
       x1 = clamp(Math.ceil(Math.max(a[0], b[0])), 1, base.width),
       y0 = clamp(Math.floor(Math.min(a[1], b[1])), 0, base.height - 1),
@@ -220,138 +189,173 @@ function Editor() {
     const pixels = base.getContext('2d')!.getImageData(x0, y0, w, h).data;
     return detectRules(pixels, w, h, x0, y0);
   }
-  function drawOverlay() {
-    const canvas = overlayCanvas.current;
-    if (!canvas || !viewportRef.current) return;
-    const ctx = canvas.getContext('2d')!;
-    canvas.width = pageCanvas.current?.width || 0;
-    canvas.height = pageCanvas.current?.height || 0;
-    canvas.style.width = pageCanvas.current?.style.width || '';
-    canvas.style.height = pageCanvas.current?.style.height || '';
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    // Встроенные изображения исключаются из рендеринга PDF.js, без белой маски по bbox.
-    for (const h of highlights.filter((v) => v.page === pageNo)) {
-      const [x, y] = toScreen(h.x, h.y + h.h);
-      const [x2, y2] = toScreen(h.x + h.w, h.y);
+  function paint(ctx: CanvasRenderingContext2D, vp: any, n: number, live = false) {
+    ctx.save();
+    const [a, b, c, d, e, f] = vp.transform;
+    ctx.setTransform(a, b, c, d, e, f);
+    for (const h of highlights.filter((v) => v.page === n)) {
       ctx.fillStyle = 'rgba(255,220,40,.38)';
-      ctx.fillRect(x, y, x2 - x, y2 - y);
+      ctx.fillRect(h.x, h.y, h.w, h.h);
     }
-    for (const ed of editsToSaveRef.current.filter((v) => v.page === pageNo)) {
-      const pad = Math.max(1.2, ed.fontSize * 0.1);
-      const [mx, my] = toScreen(ed.x - pad, ed.y + ed.fontSize * 1.02);
-      const [mx2, my2] = toScreen(ed.x + ed.w + pad, ed.y - ed.fontSize * 0.38);
-      ctx.fillStyle = ed.backgroundColor || '#fff';
-      ctx.fillRect(mx, my, mx2 - mx, my2 - my);
-      const rules = detectMaskRules(ed);
-      ctx.save();
-      ctx.strokeStyle = '#222';
-      ctx.lineWidth = Math.max(0.65, scale * 0.55);
-      for (const yy of rules.horizontal) {
-        ctx.beginPath();
-        ctx.moveTo(mx, yy);
-        ctx.lineTo(mx2, yy);
-        ctx.stroke();
-      }
-      for (const xx of rules.vertical) {
-        ctx.beginPath();
-        ctx.moveTo(xx, my);
-        ctx.lineTo(xx, my2);
-        ctx.stroke();
-      }
-      ctx.restore();
-      const [x, y] = toScreen(ed.x, ed.y);
-      ctx.font = `${ed.italic ? 'italic ' : ''}${ed.bold ? 'bold ' : ''}${ed.fontSize * scale}px ${ed.fontFamily === 'serif' ? 'DejaVu Serif, Georgia, serif' : 'DejaVu Sans, Arial, sans-serif'}`;
-      ctx.fillStyle = ed.color || '#141414';
-      ctx.fillText(ed.text, x, y, Math.max(1, ed.w * scale));
-    }
-    const draw = (s: Stroke) => {
-      if (s.page !== pageNo || s.points.length < 2) return;
-      const first = toScreen(s.points[0].x, s.points[0].y);
+    addedTexts.forEach((t, i) => {
+      if (t.page === n && (!live || i !== textIndex)) paintText(ctx, t);
+    });
+    function draw(s: Stroke) {
+      if (s.page !== n || s.points.length < 2) return;
       ctx.save();
       ctx.beginPath();
-      ctx.moveTo(first[0], first[1]);
-      for (const p of s.points.slice(1)) {
-        const q = toScreen(p.x, p.y);
-        ctx.lineTo(q[0], q[1]);
-      }
+      s.points.forEach((pt, i) => (i ? ctx.lineTo(pt.x, pt.y) : ctx.moveTo(pt.x, pt.y)));
       ctx.strokeStyle = s.color;
       ctx.globalAlpha = s.opacity ?? 1;
-      ctx.lineWidth = s.width * scale;
+      ctx.lineWidth = s.width;
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       ctx.stroke();
       ctx.restore();
-    };
+    }
     strokes.forEach(draw);
-    if (activeStroke) draw(activeStroke);
-    for (const t of addedTexts.filter((v) => v.page === pageNo)) {
-      const [x, y] = toScreen(t.x, t.y);
-      ctx.font = `${t.size * scale}px DejaVu Sans, Arial`;
-      ctx.fillStyle = t.color;
-      ctx.fillText(t.text, x, y);
+    if (live && activeStroke) draw(activeStroke);
+    for (const ed of editsToSaveRef.current.filter((v) => v.page === n)) {
+      const { x, y, width, height } = mask(ed);
+      ctx.fillStyle = ed.backgroundColor || '#fff';
+      ctx.fillRect(x, y, width, height);
+      ctx.fillStyle = '#222';
+      for (const yy of ed.horizontalRules || []) ctx.fillRect(x, yy - 0.325, width, 0.65);
+      for (const xx of ed.verticalRules || []) ctx.fillRect(xx - 0.325, y, 0.65, height);
+      paintText(ctx, ed);
     }
-    // Обновляем миниатюру текущей страницы тем же слоем предпросмотра, что виден на холсте.
-    const base = pageCanvas.current;
-    if (base && canvas.width && canvas.height) {
-      const thumb = document.createElement('canvas');
-      const ratio = Math.min(0.22 / scale, 1);
-      thumb.width = Math.max(1, Math.round(base.width * ratio));
-      thumb.height = Math.max(1, Math.round(base.height * ratio));
-      const tc = thumb.getContext('2d');
-      if (tc) {
-        tc.drawImage(base, 0, 0, thumb.width, thumb.height);
-        tc.drawImage(canvas, 0, 0, thumb.width, thumb.height);
-        const url = thumb.toDataURL('image/jpeg', 0.78);
-        thumbOverridesRef.current[pageNo - 1] = url;
-        setThumbUrls((v) => {
-          const next = v.slice();
-          next[pageNo - 1] = url;
-          return next;
-        });
-      }
-    }
+    ctx.restore();
   }
-  React.useEffect(() => {
-    drawOverlay();
-  }, [
+  const ready =
+    !!pdf && rendered?.state === pdf && rendered.n === pageNo && rendered.scale === scale;
+  const rotation = viewportRef.current?.rotation || 0;
+  function drawOverlay() {
+    const canvas = overlayCanvas.current,
+      base = pageCanvas.current;
+    if (!ready || !base || !canvas) return;
+    canvas.width = base.width;
+    canvas.height = base.height;
+    canvas.style.width = base.style.width;
+    canvas.style.height = base.style.height;
+    paint(canvas.getContext('2d')!, viewportRef.current, pageNo, true);
+  }
+  React.useEffect(drawOverlay, [
+    textIndex,
+    rendered,
     strokes,
     activeStroke,
     highlights,
     addedTexts,
-    addedImages,
-    maskedImageKeys,
-    detectedImages,
-    pageNo,
-    scale,
+    editing,
+    undoStack,
   ]);
   React.useEffect(() => {
-    if (pdf)
-      void renderPage(pdf, pageNo).catch((e) => {
-        console.error('image preview render failed', e);
-        setStatus(
-          'Не удалось обновить предпросмотр изображения. Попробуйте выбрать объект ещё раз.',
-        );
+    if (!pdf) return;
+    let cancelled = false;
+    setBusy(true);
+    renderPage(pdf, pageNo)
+      .catch((err) => {
+        if (!cancelled) {
+          console.error(err);
+          setStatus('Не удалось показать страницу.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setBusy(false);
       });
-  }, [maskedImageKeys]);
+    return () => {
+      cancelled = true;
+      renderSequence.current++;
+    };
+  }, [pdf, pageNo, scale, maskedImageKeys]);
+  // Object identity changes only for the pages whose annotations were edited.
+  const thumbnails = React.useRef(new Map<number, { items: unknown[]; url: string }>());
   React.useEffect(() => {
-    if (pdf) {
-      renderPage(pdf, pageNo).catch((e) => {
-        console.error(e);
-        setStatus('Не удалось изменить масштаб страницы.');
-      });
-    }
-  }, [scale]);
+    thumbnails.current.clear();
+  }, [pdf]);
+  React.useEffect(() => {
+    if (!pdf) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      const task = pdfjs.getDocument({ ...fontOptions, data: pdf.bytes.slice() });
+      try {
+        const doc = await task.promise;
+        const urls: string[] = [];
+        for (let n = 1; n <= doc.numPages && !cancelled; n++) {
+          const items: unknown[] = [
+            ...strokes,
+            ...highlights,
+            ...addedTexts,
+            ...addedImages,
+            ...editsToSaveRef.current,
+          ].filter((row) => row.page === n);
+          items.push(...maskedImageKeys.filter((key) => key.startsWith(n + ':')));
+          const cached = thumbnails.current.get(n);
+          if (
+            cached &&
+            cached.items.length === items.length &&
+            items.every((v, i) => v === cached.items[i])
+          ) {
+            urls.push(cached.url);
+            continue;
+          }
+          const page = await doc.getPage(n);
+          const vp = page.getViewport({ scale: 0.22 });
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.ceil(vp.width);
+          canvas.height = Math.ceil(vp.height);
+          if (maskedImageKeys.some((k) => k.startsWith(n + ':')))
+            await renderFiltered(page, canvas, vp, maskedImageKeys, pdfjs.OPS);
+          else await page.render({ canvas, viewport: vp }).promise;
+          const ctx = canvas.getContext('2d')!;
+          paint(ctx, vp, n);
+          for (const im of addedImages.filter((im) => im.page === n)) {
+            const img = new Image();
+            img.src = im.url;
+            await img.decode();
+            const [x, y] = vp.convertToViewportPoint(im.x + im.w / 2, im.y + im.h / 2);
+            ctx.save();
+            ctx.translate(x, y);
+            ctx.rotate(((vp.rotation + (im.rotation || 0)) * Math.PI) / 180);
+            ctx.drawImage(
+              img,
+              (-im.w * vp.scale) / 2,
+              (-im.h * vp.scale) / 2,
+              im.w * vp.scale,
+              im.h * vp.scale,
+            );
+            ctx.restore();
+          }
+          if (cancelled) break;
+          const url = canvas.toDataURL('image/jpeg', 0.84);
+          thumbnails.current.set(n, { items, url });
+          urls.push(url);
+        }
+        if (!cancelled) setThumbUrls(urls);
+      } catch (e) {
+        if (!cancelled) console.warn(e);
+      } finally {
+        await task.destroy();
+      }
+    }, 150);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [pdf, maskedImageKeys, addedImages, addedTexts, strokes, highlights, undoStack]);
   async function openBytes(bytes: Uint8Array, name: string) {
     setBusy(true);
-    thumbOverridesRef.current = {};
-    textItemsRef.current = [];
-    viewportRef.current = null;
-    editsToSaveRef.current = [];
+
     try {
       const state = { bytes: bytes.slice(), name };
-      const d = await pdfjs.getDocument({ data: bytes.slice() }).promise;
+      const d = await pdfjs.getDocument({ ...fontOptions, data: bytes.slice() }).promise;
       const count = d.numPages;
       await d.destroy();
+      setThumbUrls([]);
+      textItemsRef.current = [];
+      editsToSaveRef.current = [];
+      setTextValue('');
+      setTool('select');
       setPdf(state);
       setPageCount(count);
       setPageNo(1);
@@ -367,11 +371,11 @@ function Editor() {
       setMaskedImageKeys([]);
       setImageDrag(null);
       setUndoStack([]);
+      setRedoStack([]);
       setEditing(null);
       setNewTextPoint(null);
+      setTextIndex(null);
       setStatus(`${name} · ${count} страниц`);
-      await new Promise((r) => requestAnimationFrame(() => r(null)));
-      await renderPage(state, 1, []);
     } catch (e) {
       console.error(e);
       setStatus('Не удалось открыть PDF. Возможно, он повреждён или защищён паролем.');
@@ -396,15 +400,23 @@ function Editor() {
       return;
     }
     const bytes = new Uint8Array(await f.arrayBuffer());
-    remember();
-    const fallbackPoint = viewportRef.current.convertToPdfPoint(
-      pageCanvas.current!.width * 0.35,
-      pageCanvas.current!.height * 0.35,
+    const bitmap = await createImageBitmap(f).catch(() => null);
+    if (!bitmap) {
+      setStatus('Не удалось прочитать изображение.');
+      return;
+    }
+    const vp = viewportRef.current;
+    const [left, bottom, right, top] = vp.viewBox;
+    const factor = Math.min(
+      ((right - left) * 0.5) / bitmap.width,
+      ((top - bottom) * 0.5) / bitmap.height,
     );
-    let x: number = fallbackPoint[0],
-      y: number = fallbackPoint[1],
-      w = 160,
-      h = 100;
+    let w = bitmap.width * factor,
+      h = bitmap.height * factor,
+      x = (left + right - w) / 2,
+      y = (bottom + top - h) / 2;
+    bitmap.close();
+    remember();
     if (selectedDetectedImage !== null) {
       const source = detectedImages.find(
         (im) => im.page === pageNo && im.index === selectedDetectedImage,
@@ -435,6 +447,53 @@ function Editor() {
     setSelectedImage(addedImages.length);
     setTool('select');
     setStatus('Изображение добавлено. Его можно перемещать и менять размер.');
+  }
+  async function detachImage() {
+    const target = detectedImages.find(
+      (im) => im.page === pageNo && im.index === selectedDetectedImage,
+    );
+    if (!pdf || !target) return;
+    const task = pdfjs.getDocument({ ...fontOptions, data: pdf.bytes.slice() });
+    setBusy(true);
+    try {
+      const page = await (await task.promise).getPage(pageNo);
+      const ops = await page.getOperatorList();
+      const canvas = document.createElement('canvas');
+      const scale = Math.min(3, 4096 / Math.max(target.w, target.h));
+      const vp = page.getViewport({ scale, rotation: 0 });
+      const [x, y] = vp.convertToViewportPoint(target.x, target.y + target.h);
+      canvas.width = Math.ceil(target.w * scale);
+      canvas.height = Math.ceil(target.h * scale);
+      const keep = new Set<number>([
+        pdfjs.OPS.save,
+        pdfjs.OPS.restore,
+        pdfjs.OPS.transform,
+        pdfjs.OPS.dependency,
+        pdfjs.OPS.paintFormXObjectBegin,
+        pdfjs.OPS.paintFormXObjectEnd,
+        pdfjs.OPS.beginGroup,
+        pdfjs.OPS.endGroup,
+      ]);
+      await page.render({
+        canvas,
+        viewport: vp,
+        transform: [1, 0, 0, 1, -x, -y],
+        background: 'rgba(0,0,0,0)',
+        operationsFilter: (i) => i === target.operatorIndex || keep.has(ops.fnArray[i]),
+      }).promise;
+      const pixels = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data;
+      if (!pixels.some((v, i) => i % 4 === 3 && v > 0)) throw Error('Empty image');
+      const blob = await new Promise<Blob>((resolve, reject) =>
+        canvas.toBlob((b) => (b ? resolve(b) : reject(Error('PNG')))),
+      );
+      await loadImage(new File([blob], 'image.png', { type: 'image/png' }));
+    } catch (err) {
+      console.error(err);
+      setStatus('Не удалось выделить объект отдельно. Можно заменить его файлом.');
+    } finally {
+      await task.destroy();
+      setBusy(false);
+    }
   }
   function deleteDetectedImage() {
     if (selectedDetectedImage === null) return;
@@ -574,14 +633,13 @@ function Editor() {
 
   async function goPage(n: number) {
     if (!pdf || n < 1 || n > pageCount) return;
-    setBusy(true);
+    if (editing) commitEdit();
+    if (newTextPoint && textValue.trim()) addText();
+    setNewTextPoint(null);
+    setTextIndex(null);
+    setSelectedImage(null);
     setSelectedDetectedImage(null);
     setPageNo(n);
-    try {
-      await renderPage(pdf, n);
-    } finally {
-      setBusy(false);
-    }
   }
   function onPointerDown(e: React.PointerEvent<HTMLCanvasElement>) {
     if (!pdf) return;
@@ -611,6 +669,7 @@ function Editor() {
     }
     setActiveStroke(null);
   }
+  const dragRecorded = React.useRef(false);
   function startImageDrag(
     e: React.PointerEvent<HTMLElement>,
     index: number,
@@ -621,6 +680,8 @@ function Editor() {
     const im = addedImages[index];
     if (!im) return;
     setSelectedImage(index);
+    setSelectedDetectedImage(null);
+    dragRecorded.current = false;
     setImageDrag({
       index,
       startX: e.clientX,
@@ -635,46 +696,67 @@ function Editor() {
   }
   function moveImageDrag(e: React.PointerEvent<HTMLDivElement>) {
     if (!imageDrag) return;
-    const dx = (e.clientX - imageDrag.startX) / scale,
-      dy = (e.clientY - imageDrag.startY) / scale;
+    if (!dragRecorded.current) {
+      remember();
+      dragRecorded.current = true;
+    }
+    const start = toPdf(imageDrag.startX, imageDrag.startY),
+      end = toPdf(e.clientX, e.clientY);
+    const dx = end.x - start.x,
+      dy = start.y - end.y;
     setAddedImages((v) =>
-      v.map((im, i) =>
-        i !== imageDrag.index
-          ? im
-          : imageDrag.mode === 'move'
-            ? { ...im, x: imageDrag.origX + dx, y: imageDrag.origY - dy }
-            : {
-                ...im,
-                w: Math.max(24, imageDrag.origW + dx),
-                h: Math.max(24, imageDrag.origH + dy),
-              },
-      ),
+      v.map((im, i) => {
+        if (i !== imageDrag.index) return im;
+        const { origX, origY, origW, origH } = imageDrag;
+        if (imageDrag.mode === 'move') return { ...im, x: origX + dx, y: origY - dy };
+        const angle = ((im.rotation || 0) * Math.PI) / 180;
+        const cos = Math.cos(angle),
+          sin = Math.sin(angle);
+        const dw = Math.max(4 - origW, cos * dx + sin * dy),
+          dh = Math.max(4 - origH, -sin * dx + cos * dy);
+        return {
+          ...im,
+          w: origW + dw,
+          h: origH + dh,
+          x: origX + (cos * dw - sin * dh - dw) / 2,
+          y: origY - (sin * dw + cos * dh + dh) / 2,
+        };
+      }),
     );
   }
   function endImageDrag() {
     setImageDrag(null);
   }
-  function rotateAddedImage(index: number) {
+  function rotateAddedImage(index: number, delta = 90) {
     remember();
     setAddedImages((v) =>
-      v.map((im, i) => (i === index ? { ...im, rotation: ((im.rotation || 0) + 90) % 360 } : im)),
+      v.map((im, i) =>
+        i === index ? { ...im, rotation: ((im.rotation || 0) + delta + 360) % 360 } : im,
+      ),
     );
   }
   function onPageClick(e: React.MouseEvent<HTMLCanvasElement>) {
     if (!pdf || tool !== 'text') return;
     const p = toPdf(e.clientX, e.clientY);
     setNewTextPoint(p);
-    setStatus('Введите текст в поле слева и нажмите «Разместить текст».');
+    requestAnimationFrame(() => newInputRef.current?.focus());
+    setStatus('Введите текст на странице. Enter — разместить, Esc — отменить.');
   }
   function sampleTextColor(item: TextItem): string {
     const c = pageCanvas.current;
     if (!c) return '#141414';
     try {
-      const [sx, sy] = toScreen(item.transform[4], item.transform[5]);
+      const [x, y] = item.transform.slice(4);
+      const a = toScreen(x, y + item.height * 0.86),
+        b = toScreen(x + item.width, y - item.height * 0.22);
+      const sx = Math.min(a[0], b[0]),
+        sy = Math.min(a[1], b[1]);
+      const sw = Math.abs(a[0] - b[0]),
+        sh = Math.abs(a[1] - b[1]);
       const x0 = clamp(Math.floor(sx), 0, c.width - 1),
-        y0 = clamp(Math.floor(sy - item.height * scale * 1.4), 0, c.height - 1),
-        w = clamp(Math.ceil(item.width * scale), 1, c.width - x0),
-        h = clamp(Math.ceil(item.height * scale * 1.8), 1, c.height - y0);
+        y0 = clamp(Math.floor(sy), 0, c.height - 1),
+        w = clamp(Math.ceil(sw), 1, c.width - x0),
+        h = clamp(Math.ceil(sh), 1, c.height - y0);
       const data = c.getContext('2d')!.getImageData(x0, y0, w, h).data;
       const bins = new Map<string, { n: number; r: number; g: number; b: number }>();
       for (let i = 0; i < data.length; i += 4) {
@@ -705,50 +787,49 @@ function Editor() {
       return '#141414';
     }
   }
-  function sampleBackgroundColor(item: TextItem, size: number): string {
+  function sampleBackgroundColor(item: TextItem): string {
     const c = pageCanvas.current;
     if (!c || !viewportRef.current) return '#ffffff';
     try {
-      const [sx, sy] = toScreen(item.transform[4], item.transform[5]);
+      const [x, y] = item.transform.slice(4);
+      const a = toScreen(x, y + item.height * 0.86),
+        b = toScreen(x + item.width, y - item.height * 0.22);
+      const sx = Math.min(a[0], b[0]),
+        sy = Math.min(a[1], b[1]);
+      const sw = Math.abs(a[0] - b[0]),
+        sh = Math.abs(a[1] - b[1]);
       const left = clamp(Math.floor(sx - 3), 0, c.width - 1),
-        right = clamp(Math.ceil(sx + Math.max(item.width, size * 1.4) * scale + 3), 1, c.width);
-      const top = clamp(Math.floor(sy - size * 1.15 * scale - 3), 0, c.height - 1),
-        bottom = clamp(Math.ceil(sy + size * 0.35 * scale + 3), 1, c.height);
+        right = clamp(Math.ceil(sx + sw + 3), 1, c.width);
+      const top = clamp(Math.floor(sy - 2), 0, c.height - 1),
+        bottom = clamp(Math.ceil(sy + sh + 2), 1, c.height);
       const w = right - left,
         h = bottom - top;
       if (w < 4 || h < 4) return '#ffffff';
       const data = c.getContext('2d')!.getImageData(left, top, w, h).data;
-      const samples: number[][] = [];
-      const add = (x: number, y: number) => {
-        const k = (y * w + x) * 4;
-        samples.push([data[k], data[k + 1], data[k + 2]]);
-      };
-      const band = Math.max(1, Math.min(3, Math.floor(Math.min(w, h) * 0.08)));
-      for (let y = 0; y < band; y++)
-        for (let x = 0; x < w; x++) {
-          add(x, y);
-          add(x, h - 1 - y);
+      const bins = new Map<number, number>();
+      let best = 0xffffff,
+        max = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const value = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+        const count = (bins.get(value) || 0) + 1;
+        bins.set(value, count);
+        if (count > max) {
+          best = value;
+          max = count;
         }
-      for (let x = 0; x < band; x++)
-        for (let y = band; y < h - band; y++) {
-          add(x, y);
-          add(w - 1 - x, y);
-        }
-      const channel = (i: number) =>
-        samples.map((v) => v[i]).sort((a, b) => a - b)[Math.floor(samples.length / 2)];
-      return (
-        '#' +
-        [channel(0), channel(1), channel(2)]
-          .map((v) => Math.round(v).toString(16).padStart(2, '0'))
-          .join('')
-      );
+      }
+      return '#' + best.toString(16).padStart(6, '0');
     } catch {
       return '#ffffff';
     }
   }
+  const initialEdit = React.useRef<TextEdit | null>(null);
   function beginEdit(index: number, item: TextItem) {
+    if (editing && editing.index !== index) commitEdit();
     setTool('edit');
-    const size = Math.max(8, Math.hypot(item.transform[2], item.transform[3]));
+    setSelectedImage(null);
+    setSelectedDetectedImage(null);
+    const size = item.height;
     const existing = editsToSaveRef.current.find((e) => e.page === pageNo && e.index === index);
     const box: TextEdit = existing || {
       page: pageNo,
@@ -757,26 +838,34 @@ function Editor() {
       text: item.str,
       x: item.transform[4],
       y: item.transform[5],
-      w: Math.max(item.width, size * 1.4),
-      h: Math.max(item.height, size),
+      w: item.width,
+      h: item.height,
       fontSize: size,
       color: sampleTextColor(item),
-      backgroundColor: sampleBackgroundColor(item, size),
+      backgroundColor: sampleBackgroundColor(item),
       fontFamily: item.fontFamily,
       bold: item.bold,
       italic: item.italic,
     };
+    initialEdit.current = box;
     setEditing({ ...box });
     setTimeout(() => editInputRef.current?.focus(), 0);
   }
   function commitEdit() {
     if (!editing) return;
+    if (JSON.stringify(editing) === JSON.stringify(initialEdit.current)) {
+      setEditing(null);
+      return;
+    }
     remember();
     const rules = detectMaskRules(editing);
-    const horizontalRules = rules.horizontal.map(
-      (y) => viewportRef.current.convertToPdfPoint(0, y)[1],
-    );
-    const verticalRules = rules.vertical.map((x) => viewportRef.current.convertToPdfPoint(x, 0)[0]);
+    const swapped = rotation % 180 !== 0;
+    const horizontalRules = swapped
+      ? rules.vertical.map((x) => viewportRef.current.convertToPdfPoint(x, 0)[1])
+      : rules.horizontal.map((y) => viewportRef.current.convertToPdfPoint(0, y)[1]);
+    const verticalRules = swapped
+      ? rules.horizontal.map((y) => viewportRef.current.convertToPdfPoint(0, y)[0])
+      : rules.vertical.map((x) => viewportRef.current.convertToPdfPoint(x, 0)[0]);
     const committed = { ...editing, horizontalRules, verticalRules };
     editsToSaveRef.current = [
       ...editsToSaveRef.current.filter(
@@ -786,9 +875,7 @@ function Editor() {
     ];
     setEditing(null);
     drawOverlay();
-    setStatus(
-      'Изменение применено. Линии таблиц определяются только по краям области, чтобы штрихи букв не превращались в полосы. Проверьте результат после сохранения.',
-    );
+    setStatus('Текст изменён. Ctrl+Z — отменить.');
   }
   function handleEditKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === 'Escape') {
@@ -802,36 +889,76 @@ function Editor() {
       commitEdit();
     }
   }
+  function nextTexts() {
+    if (!newTextPoint || !textValue.trim()) return addedTexts;
+    const row = {
+      ...format,
+      ...newTextPoint,
+      page: pageNo,
+      size: fontSize,
+      color,
+      text: textValue,
+    };
+    return textIndex === null
+      ? [...addedTexts, row]
+      : addedTexts.map((t, i) => (i === textIndex ? row : t));
+  }
+  function editAddedText(t: AddedText, index: number) {
+    if (editing) commitEdit();
+    setTool('text');
+    setTextIndex(index);
+    setNewTextPoint({ x: t.x, y: t.y });
+    setTextValue(t.text);
+    setColor(t.color);
+    setFontSize(t.size);
+    setFormat({
+      fontFamily: t.fontFamily || 'sans-serif',
+      bold: !!t.bold,
+      italic: !!t.italic,
+      underline: !!t.underline,
+    });
+    requestAnimationFrame(() => newInputRef.current?.focus());
+  }
   function addText() {
     if (!newTextPoint || !textValue.trim()) return;
     remember();
-    setAddedTexts((v) => [
-      ...v,
-      {
-        page: pageNo,
-        text: textValue,
-        x: newTextPoint.x,
-        y: newTextPoint.y,
-        size: fontSize,
-        color,
-      },
-    ]);
+    setAddedTexts(nextTexts());
     setTextValue('');
     setNewTextPoint(null);
-    setStatus('Текст размещён. Он сразу виден на странице.');
+    setTextIndex(null);
+    setStatus('Текст размещён. Для правки нажмите «Выбор» и выберите надпись.');
   }
   function undo() {
-    const prev = undoStack[undoStack.length - 1];
+    restore(false);
+  }
+  function restore(redo: boolean) {
+    const source = redo ? redoStack : undoStack;
+    const prev = source.at(-1);
     if (!prev) return;
+    (redo ? setUndoStack : setRedoStack)((s) => [...s, snapshot()]);
+    (redo ? setRedoStack : setUndoStack)(source.slice(0, -1));
+    if (prev.pdf !== pdf) {
+      setPdf(prev.pdf);
+      setPageCount(prev.pageCount);
+      setRangeEnd(prev.pageCount);
+    }
+    setPageNo(prev.pageNo);
     setStrokes(prev.strokes);
     setHighlights(prev.highlights);
     setAddedTexts(prev.texts);
     setAddedImages(prev.images);
-    setMaskedImageKeys(prev.maskedImages || []);
+    setMaskedImageKeys(prev.maskedImages);
     editsToSaveRef.current = prev.edits;
+    setSelectedImage(null);
+    setSelectedDetectedImage(null);
     setEditing(null);
-    setUndoStack((s) => s.slice(0, -1));
-    setStatus('Последнее действие отменено.');
+    setNewTextPoint(null);
+    setTextIndex(null);
+    setStatus(redo ? 'Действие повторено.' : 'Действие отменено.');
+  }
+  function applyStyle(patch: Partial<Style>) {
+    if (editing) setEditing({ ...editing, ...patch });
+    else setFormat({ ...format, ...patch });
   }
   React.useEffect(() => {
     const onShortcut = (e: KeyboardEvent) => {
@@ -839,14 +966,50 @@ function Editor() {
       const typing =
         !!target &&
         (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable);
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      const cmd = e.ctrlKey || e.metaKey;
+      const code = e.code;
+      if (cmd && ['KeyB', 'KeyI', 'KeyU'].includes(code) && (editing || tool === 'text')) {
         e.preventDefault();
-        if (pdf && !busy) void savePdf();
+        const k = code === 'KeyB' ? 'bold' : code === 'KeyI' ? 'italic' : 'underline';
+        applyStyle({ [k]: !(editing || format)[k] });
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !typing) {
+      if (cmd && code === 'KeyS') {
         e.preventDefault();
-        undo();
+        if (!busy && pdf) void savePdf();
+        return;
+      }
+      if (cmd && code === 'KeyO') {
+        e.preventDefault();
+        fileRef.current?.click();
+        return;
+      }
+      if (e.key === 'Escape') {
+        setTextValue('');
+        setEditing(null);
+        setNewTextPoint(null);
+        setTextIndex(null);
+        setSelectedImage(null);
+        setSelectedDetectedImage(null);
+        setTool('select');
+        return;
+      }
+      if (typing || busy) return;
+      if (cmd && (code === 'KeyZ' || code === 'KeyY')) {
+        e.preventDefault();
+        restore(code === 'KeyY' || e.shiftKey);
+        return;
+      }
+      if (cmd && ['Equal', 'Minus', 'Digit0'].includes(code)) {
+        e.preventDefault();
+        setScale((v) =>
+          code === 'Digit0' ? 1 : clamp(v + (code === 'Equal' ? 0.1 : -0.1), 0.65, 2.2),
+        );
+        return;
+      }
+      if (!cmd && ['PageUp', 'PageDown'].includes(code)) {
+        e.preventDefault();
+        void goPage(pageNo + (code === 'PageUp' ? -1 : 1));
         return;
       }
       if (e.key === 'Enter' && !typing) {
@@ -888,34 +1051,23 @@ function Editor() {
     };
     window.addEventListener('keydown', onShortcut);
     return () => window.removeEventListener('keydown', onShortcut);
-  }, [
-    pdf,
-    busy,
-    undoStack,
-    selectedImage,
-    selectedDetectedImage,
-    detectedImages,
-    editing,
-    pageNo,
-    strokes,
-    highlights,
-    addedTexts,
-    addedImages,
-    maskedImageKeys,
-  ]);
+  });
   async function savePdf() {
     if (!pdf) return;
     setBusy(true);
     try {
+      if (editing) commitEdit();
+      if (newTextPoint && textValue.trim()) addText();
       const out = await exportPdf({
         bytes: pdf.bytes,
         maskedImageKeys,
         highlights,
-        addedTexts,
+        addedTexts: nextTexts(),
         strokes,
         addedImages,
         edits: editsToSaveRef.current,
         pdfjs,
+        fontOptions,
         createCanvas: () => document.createElement('canvas'),
         loadFont: async (name) =>
           (await fetch(chrome.runtime.getURL('fonts/' + name))).arrayBuffer(),
@@ -937,7 +1089,7 @@ function Editor() {
       setBusy(false);
     }
   }
-  const editsToSaveRef = React.useRef<TextEdit[]>([]);
+
   React.useEffect(() => {
     drawOverlay();
   }, [editing]);
@@ -988,7 +1140,7 @@ function Editor() {
       if (d.getPageCount() === 0) throw new Error('В выбранных файлах нет страниц.');
       const bytes = new Uint8Array(await d.save());
       // Проверяем собранный PDF до изменения состояния редактора, чтобы не оставлять белый экран.
-      const check = await pdfjs.getDocument({ data: bytes.slice() }).promise;
+      const check = await pdfjs.getDocument({ ...fontOptions, data: bytes.slice() }).promise;
       const count = check.numPages;
       await check.destroy();
       const nameBase =
@@ -999,12 +1151,13 @@ function Editor() {
       const nextPage = pdf ? Math.min(pageNo, count) : 1;
       setPdf(state);
       setPageCount(count);
+      if (pdf) remember();
       setPageNo(nextPage);
       setRangeStart(1);
       setRangeEnd(count);
       // При добавлении к существующему PDF все его оверлеи остаются на своих страницах.
       if (!pdf) {
-        thumbOverridesRef.current = {};
+        setThumbUrls([]);
         setStrokes([]);
         setHighlights([]);
         setAddedTexts([]);
@@ -1014,11 +1167,11 @@ function Editor() {
         setSelectedDetectedImage(null);
         setMaskedImageKeys([]);
         setUndoStack([]);
+        setRedoStack([]);
         editsToSaveRef.current = [];
         setEditing(null);
       }
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      await renderPage(state, nextPage);
+
       setStatus(
         `Добавлено: PDF — ${pdfAdded}, изображения — ${imageAdded}. Всего страниц: ${count}.`,
       );
@@ -1034,72 +1187,28 @@ function Editor() {
     }
   }
 
-  async function rotateBy(delta: number) {
-    if (!pdf) return;
-    if (
-      strokes.length ||
-      highlights.length ||
-      addedTexts.length ||
-      addedImages.length ||
-      maskedImageKeys.length ||
-      editsToSaveRef.current.length ||
-      editing
-    ) {
+  async function rotateBy(delta: number, all = false) {
+    if (!pdf || busy) return;
+    setBusy(true);
+    try {
+      const d = await PDFDocument.load(pdf.bytes);
+      for (const p of all ? d.getPages() : [d.getPage(pageNo - 1)])
+        p.setRotation(degrees((p.getRotation().angle + delta + 360) % 360));
+      const bytes = await d.save();
+      remember();
+      setPdf({ bytes, name: pdf.name });
       setStatus(
-        'Сначала скачайте изменения, затем поворачивайте страницу, чтобы не потерять правки.',
+        all ? 'Все страницы повёрнуты.' : 'Страница повёрнута. Правки сохранены в редакторе.',
       );
-      return;
-    }
-    setBusy(true);
-    try {
-      const d = await PDFDocument.load(pdf.bytes);
-      const p = d.getPage(pageNo - 1);
-      const angle = (((p.getRotation().angle + delta) % 360) + 360) % 360;
-      p.setRotation(degrees(angle));
-      const b = new Uint8Array(await d.save());
-      const state = { bytes: b, name: pdf.name };
-      setPdf(state);
-      thumbOverridesRef.current = {};
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      await renderPage(state, pageNo);
-      setStatus(`Страница повёрнута на ${delta > 0 ? '90° по часовой' : '90° против часовой'}.`);
-    } catch (e) {
-      console.error('rotateBy failed', e);
-      setStatus('Не удалось повернуть страницу. Исходный документ сохранён без изменений.');
+    } catch (err) {
+      console.error(err);
+      setStatus('Не удалось повернуть документ.');
     } finally {
       setBusy(false);
     }
   }
-  async function rotate() {
-    await rotateBy(90);
-  }
-  async function rotateAll() {
-    if (!pdf) return;
-    if (
-      strokes.length ||
-      highlights.length ||
-      addedTexts.length ||
-      addedImages.length ||
-      maskedImageKeys.length ||
-      editsToSaveRef.current.length
-    ) {
-      setStatus('Сначала скачайте текущий PDF с изменениями, затем поворачивайте все страницы.');
-      return;
-    }
-    setBusy(true);
-    try {
-      const d = await PDFDocument.load(pdf.bytes);
-      for (const p of d.getPages()) p.setRotation(degrees((p.getRotation().angle + 90) % 360));
-      const b = new Uint8Array(await d.save());
-      await openBytes(b, pdf.name);
-      setStatus('Все страницы повёрнуты на 90°. Скачайте документ, чтобы сохранить результат.');
-    } catch (e) {
-      console.error(e);
-      setStatus('Не удалось повернуть все страницы.');
-    } finally {
-      setBusy(false);
-    }
-  }
+  const rotate = () => rotateBy(90);
+  const rotateAll = () => rotateBy(90, true);
   async function exportPageRange(startValue = rangeStart, endValue = rangeEnd) {
     if (!pdf) return;
     if (
@@ -1191,8 +1300,7 @@ function Editor() {
       const bytes = new Uint8Array(await out.save());
       await openBytes(bytes, pdf.name);
       setPageNo(to);
-      await new Promise((r) => requestAnimationFrame(() => r(null)));
-      await renderPage({ bytes, name: pdf.name }, to);
+
       setStatus(
         `Страница ${from} перемещена на место ${to}. Нажмите «Скачать PDF», чтобы сохранить новый порядок.`,
       );
@@ -1225,7 +1333,62 @@ function Editor() {
       setStatus('Не удалось получить PDF из вкладки. Скачайте его и откройте с компьютера.');
     }
   }
-  const pageTextItems = textItemsRef.current;
+  const pageTextItems = ready ? textItemsRef.current : [];
+  const style = editing || format;
+  const formatBar = (
+    <div className="font-bar">
+      <label>
+        Шрифт
+        <select
+          aria-label="Шрифт"
+          value={style.fontFamily}
+          onChange={(e) => applyStyle({ fontFamily: e.target.value as Style['fontFamily'] })}
+        >
+          <option value="sans-serif">DejaVu Sans</option>
+          <option value="serif">DejaVu Serif</option>
+        </select>
+      </label>
+      <div>
+        {(['bold', 'italic', 'underline'] as const).map((key, i) => (
+          <button
+            key={key}
+            className={'btn light ' + key}
+            aria-pressed={!!style[key]}
+            title={['Жирный (Ctrl+B)', 'Курсив (Ctrl+I)', 'Подчёркнутый (Ctrl+U)'][i]}
+            onClick={() => applyStyle({ [key]: !style[key] })}
+          >
+            {['Ж', 'К', 'Ч'][i]}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+  function inlineBounds(ed: TextEdit) {
+    const pos = place(ed.x, ed.y, ed.fontSize * scale * 0.94);
+    const ctx = overlayCanvas.current!.getContext('2d')!;
+    ctx.save();
+    ctx.font = fontCss(ed, ed.fontSize * scale);
+    const width = Math.max(
+      ed.w * scale,
+      ...ed.text.split('\n').map((line) => ctx.measureText(line).width),
+    );
+    ctx.restore();
+    return {
+      ...pos,
+      width: width + 2,
+      transform: pos.transform + ' scaleX(' + Math.min(1, (ed.w * scale) / width) + ')',
+    };
+  }
+  function place(x: number, y: number, offset: number) {
+    const [left, top] = toScreen(x, y);
+    return {
+      left,
+      top,
+      transformOrigin: '0 0',
+      transform: 'rotate(' + rotation + 'deg) translateY(-' + offset + 'px)',
+    };
+  }
+
   return (
     <div className={`app theme-${theme}`}>
       <header className="topbar">
@@ -1237,14 +1400,16 @@ function Editor() {
           </div>
         </div>
         <div className="top-actions">
-          <button
-            className="theme-toggle"
-            onClick={() => setTheme((v) => (v === 'dark' ? 'light' : 'dark'))}
-            title="Переключить тему"
+          <select
+            className="appearance"
+            aria-label="Тема"
+            value={mode}
+            onChange={(e) => changeMode(e.target.value as typeof mode)}
           >
-            <span className="theme-toggle-icon">{theme === 'dark' ? '☀' : '☾'}</span>
-            <span>{theme === 'dark' ? 'Светлая тема' : 'Тёмная тема'}</span>
-          </button>
+            <option value="auto">Тема браузера</option>
+            <option value="light">Светлая</option>
+            <option value="dark">Тёмная</option>
+          </select>
           <button className="btn light" onClick={() => fileRef.current?.click()}>
             Открыть PDF
           </button>
@@ -1254,7 +1419,15 @@ function Editor() {
             onClick={undo}
             title="Ctrl + Z"
           >
-            ↶ Отменить
+            Отменить
+          </button>
+          <button
+            className="btn light"
+            title="Ctrl+Y"
+            disabled={!redoStack.length || busy}
+            onClick={() => restore(true)}
+          >
+            Повторить
           </button>
           <button className="btn primary" disabled={!pdf || busy} onClick={savePdf}>
             Скачать PDF
@@ -1266,14 +1439,20 @@ function Editor() {
         hidden
         type="file"
         accept="application/pdf,.pdf"
-        onChange={(e) => loadFile(e.target.files?.[0])}
+        onChange={(e) => {
+          void loadFile(e.target.files?.[0]);
+          e.target.value = '';
+        }}
       />
       <input
         ref={imageRef}
         hidden
         type="file"
         accept="image/png,image/jpeg"
-        onChange={(e) => loadImage(e.target.files?.[0])}
+        onChange={(e) => {
+          void loadImage(e.target.files?.[0]);
+          e.target.value = '';
+        }}
       />
       <input
         ref={mergeRef}
@@ -1288,9 +1467,25 @@ function Editor() {
         }}
       />
       <div className="toolbar">
-        <button className="tool active">✎ Редактирование</button>
+        <b>
+          {
+            {
+              select: 'Выбор',
+              text: 'Новый текст',
+              edit: 'Правка текста',
+              draw: 'Кисть',
+              highlight: 'Маркер',
+              image: 'Изображение',
+              signature: 'Подпись',
+            }[tool]
+          }
+        </b>
         <span className="toolbar-note">
-          Выбирайте текст и изображения прямо на странице; инструменты собраны в панели свойств.
+          {tool === 'text'
+            ? 'Нажмите на страницу и начните ввод. Enter — разместить, Shift+Enter — новая строка.'
+            : tool === 'edit'
+              ? 'Нажмите на текст. Enter — применить, Esc — отменить.'
+              : 'Выберите инструмент слева. Для работы с изображением нажмите на него в режиме «Выбор».'}
         </span>
       </div>
       <main className="main">
@@ -1350,50 +1545,66 @@ function Editor() {
         </nav>
         <aside className="panel">
           <h3>Редактирование</h3>
-          <div className="quick-tools">
+          <div
+            className="quick-tools"
+            onClickCapture={() => {
+              if (editing) commitEdit();
+              if (newTextPoint && textValue.trim()) addText();
+              setNewTextPoint(null);
+              setTextIndex(null);
+              setSelectedImage(null);
+              setSelectedDetectedImage(null);
+            }}
+          >
             <button
               className={tool === 'select' ? 'quick-tool active' : 'quick-tool'}
               onClick={() => setTool('select')}
             >
-              ↖ Выбор
+              <Icon name="select" />
+              Выбор
             </button>
             <button
               className={tool === 'edit' ? 'quick-tool active' : 'quick-tool'}
               disabled={!pdf}
               onClick={() => setTool('edit')}
             >
-              T Изменить текст
+              <Icon name="edit" />
+              Изменить текст
             </button>
             <button
               className={tool === 'text' ? 'quick-tool active' : 'quick-tool'}
               disabled={!pdf}
               onClick={() => setTool('text')}
             >
-              ＋ Новый текст
+              <Icon name="text" />
+              Новый текст
             </button>
             <button
               className={tool === 'image' ? 'quick-tool active' : 'quick-tool'}
               disabled={!pdf}
               onClick={() => {
-                setTool('image');
+                setTool('select');
                 imageRef.current?.click();
               }}
             >
-              ▧ Добавить изображение
+              <Icon name="image" />
+              Добавить изображение
             </button>
             <button
               className={tool === 'draw' ? 'quick-tool active' : 'quick-tool'}
               disabled={!pdf}
               onClick={() => setTool('draw')}
             >
-              ✎ Рисовать
+              <Icon name="draw" />
+              Рисовать
             </button>
             <button
               className={tool === 'highlight' ? 'quick-tool active' : 'quick-tool'}
               disabled={!pdf}
               onClick={() => setTool('highlight')}
             >
-              ▨ Маркер
+              <Icon name="highlight" />
+              Маркер
             </button>
             <button
               className={tool === 'signature' ? 'quick-tool active' : 'quick-tool'}
@@ -1403,11 +1614,34 @@ function Editor() {
                 setStatus('Нарисуйте подпись в области слева, затем добавьте её в документ.');
               }}
             >
-              ✍ Подпись
+              <Icon name="signature" />
+              Подпись
             </button>
           </div>
           <div className="separator" />
-          <h3>Свойства выбранного инструмента</h3>
+          {tool === 'select' && ready && (
+            <div className="image-list">
+              <h3>
+                Изображения на странице · {detectedImages.filter((i) => i.page === pageNo).length}
+              </h3>
+              {detectedImages
+                .filter((i) => i.page === pageNo)
+                .map((im, i) => (
+                  <button
+                    key={im.index}
+                    className="btn light full"
+                    aria-pressed={selectedDetectedImage === im.index}
+                    onClick={() => {
+                      setSelectedImage(null);
+                      setSelectedDetectedImage(im.index);
+                    }}
+                  >
+                    Изображение {i + 1} · {Math.round(im.w)} × {Math.round(im.h)}
+                  </button>
+                ))}
+            </div>
+          )}
+          {tool !== 'select' && <h3>Свойства инструмента</h3>}
           {tool === 'signature' && (
             <div className="tool-properties signature-box">
               <div className="property-title">
@@ -1443,6 +1677,7 @@ function Editor() {
           )}
           {tool === 'text' && (
             <>
+              {formatBar}
               <label>Текст</label>
               <textarea
                 value={textValue}
@@ -1507,7 +1742,6 @@ function Editor() {
                 <>
                   <label>Изменить текст</label>
                   <textarea
-                    ref={editInputRef}
                     value={editing.text}
                     onChange={(e) => setEditing((v) => (v ? { ...v, text: e.target.value } : v))}
                     onKeyDown={handleEditKeyDown}
@@ -1530,40 +1764,7 @@ function Editor() {
                     value={editing.color || '#141414'}
                     onChange={(e) => setEditing((v) => (v ? { ...v, color: e.target.value } : v))}
                   />
-                  <label>Семейство шрифта</label>
-                  <select
-                    value={editing.fontFamily || 'sans-serif'}
-                    onChange={(e) =>
-                      setEditing((v) =>
-                        v ? { ...v, fontFamily: e.target.value as 'serif' | 'sans-serif' } : v,
-                      )
-                    }
-                  >
-                    <option value="serif">С засечками</option>
-                    <option value="sans-serif">Без засечек</option>
-                  </select>
-                  <div className="edit-style-toggles">
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={editing.bold}
-                        onChange={(e) =>
-                          setEditing((v) => (v ? { ...v, bold: e.target.checked } : v))
-                        }
-                      />{' '}
-                      Жирный
-                    </label>
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={editing.italic}
-                        onChange={(e) =>
-                          setEditing((v) => (v ? { ...v, italic: e.target.checked } : v))
-                        }
-                      />{' '}
-                      Курсив
-                    </label>
-                  </div>
+                  {formatBar}
                   <button className="btn primary full" onClick={commitEdit}>
                     Применить изменение
                   </button>
@@ -1592,8 +1793,20 @@ function Editor() {
                 Нажмите Enter, чтобы скрыть рамку и увидеть результат. Для повторного редактирования
                 нажмите на изображение.
               </p>
+              <button
+                className="btn light full"
+                onClick={() => rotateAddedImage(selectedImage, -90)}
+              >
+                Влево на 90°
+              </button>
+              <button
+                className="btn light full"
+                onClick={() => rotateAddedImage(selectedImage, 180)}
+              >
+                Развернуть на 180°
+              </button>
               <button className="btn light full" onClick={() => rotateAddedImage(selectedImage)}>
-                ↻ Повернуть на 90°
+                Вправо на 90°
               </button>
               <button
                 className="btn light full"
@@ -1621,6 +1834,9 @@ function Editor() {
                 выбранного изображения. Затронутая страница сохраняется как качественное
                 изображение, чтобы восстановить содержимое под ним.
               </p>
+              <button className="btn primary full" disabled={busy} onClick={detachImage}>
+                Переместить или повернуть
+              </button>
               <button className="btn light full" onClick={replaceDetectedImage}>
                 Заменить изображение
               </button>
@@ -1706,13 +1922,13 @@ function Editor() {
             </button>
           </div>
           <button className="btn light full" disabled={!pdf} onClick={rotate}>
-            ↻ Повернуть страницу
+            Повернуть страницу
           </button>
           <button className="btn light full" disabled={!pdf || pageCount <= 1} onClick={deletePage}>
             Удалить страницу
           </button>
           <button className="btn light full" disabled={!pdf || busy} onClick={rotateAll}>
-            ↻ Повернуть все страницы
+            Повернуть все страницы
           </button>
           <div className="separator" />
           <h3>Страницы и экспорт</h3>
@@ -1787,7 +2003,7 @@ function Editor() {
                 title="Повернуть против часовой стрелки"
                 onClick={() => void rotateBy(-90)}
               >
-                ↶
+                <Icon name="left" />
               </button>
               <button
                 className="page-rotate-arrow"
@@ -1795,7 +2011,7 @@ function Editor() {
                 title="Повернуть по часовой стрелке"
                 onClick={() => void rotateBy(90)}
               >
-                ↷
+                <Icon name="right" />
               </button>
             </span>
           </div>
@@ -1826,47 +2042,52 @@ function Editor() {
                   onPointerCancel={onPointerUp}
                   onClick={onPageClick}
                 />
-                {detectedImages
-                  .filter((im) => im.page === pageNo)
-                  .map((im) => {
-                    const [x, y] = toScreen(im.x, im.y + im.h),
-                      [x2, y2] = toScreen(im.x + im.w, im.y);
-                    return (
-                      <button
-                        key={`det-${im.index}`}
-                        className={`detected-image-hit ${selectedDetectedImage === im.index ? 'selected' : ''}`}
-                        style={{
-                          left: Math.min(x, x2),
-                          top: Math.min(y, y2),
-                          width: Math.abs(x2 - x),
-                          height: Math.abs(y2 - y),
-                        }}
-                        title="Выбрать встроенное изображение"
-                        onClick={() => {
-                          setSelectedDetectedImage(im.index);
-                          setSelectedImage(null);
-                          setTool('select');
-                          setStatus(
-                            'Встроенное изображение выделено. В панели свойств доступны действия.',
-                          );
-                        }}
-                      />
-                    );
-                  })}
+                {ready &&
+                  tool === 'select' &&
+                  detectedImages
+                    .filter((im) => im.page === pageNo)
+                    .map((im) => {
+                      const [x, y] = toScreen(im.x, im.y + im.h),
+                        [x2, y2] = toScreen(im.x + im.w, im.y);
+                      return (
+                        <button
+                          key={`det-${im.index}`}
+                          className={`detected-image-hit ${selectedDetectedImage === im.index ? 'selected' : ''}`}
+                          style={{
+                            left: Math.min(x, x2),
+                            top: Math.min(y, y2),
+                            width: Math.abs(x2 - x),
+                            height: Math.abs(y2 - y),
+                          }}
+                          title="Выбрать встроенное изображение"
+                          onClick={() => {
+                            setSelectedDetectedImage(im.index);
+                            setSelectedImage(null);
+                            setTool('select');
+                            setStatus(
+                              'Встроенное изображение выделено. В панели свойств доступны действия.',
+                            );
+                          }}
+                        />
+                      );
+                    })}
                 <div className="text-layer">
                   {pageTextItems.map((item, i) => {
-                    const [x, y] = toScreen(item.transform[4], item.transform[5]);
-                    const fs = Math.max(7, Math.hypot(item.transform[2], item.transform[3]));
                     return (
                       <span
                         key={`${i}-${pageNo}`}
-                        className="text-hit"
+                        className={
+                          tool === 'edit' || tool === 'select' ? 'text-hit' : 'text-hit passive'
+                        }
                         style={{
-                          left: x,
-                          top: y - fs * scale,
-                          width: Math.max(item.width * scale, fs * 1.5),
-                          height: fs * 1.35 * scale,
-                          fontSize: fs * scale,
+                          ...place(
+                            item.transform[4],
+                            item.transform[5],
+                            item.height * scale * 0.86,
+                          ),
+                          width: item.width * scale,
+                          height: item.height * scale * 1.1,
+                          fontSize: item.height * scale,
                         }}
                         onClick={() => beginEdit(i, item)}
                       >
@@ -1875,85 +2096,132 @@ function Editor() {
                     );
                   })}
                 </div>
-                {addedImages.map((im, i) =>
-                  im.page === pageNo
-                    ? (() => {
-                        const [x, y] = toScreen(im.x, im.y + im.h);
-                        return (
-                          <div
-                            key={`${pageNo}-${i}`}
-                            className={`image-frame ${selectedImage === i ? 'selected' : ''}`}
-                            style={{
-                              left: x,
-                              top: y,
-                              width: im.w * scale,
-                              height: im.h * scale,
-                              transform: `rotate(${im.rotation || 0}deg)`,
-                            }}
-                            onPointerDown={(e) => startImageDrag(e, i, 'move')}
-                            onPointerMove={moveImageDrag}
-                            onPointerUp={endImageDrag}
-                            onPointerCancel={endImageDrag}
-                          >
-                            <img className="placed-image" src={im.url} />
-                            {selectedImage === i && (
-                              <>
-                                <span className="image-size">Перетащите для перемещения</span>
-                                <button
-                                  className="image-rotate"
-                                  title="Повернуть изображение"
-                                  onPointerDown={(e) => e.stopPropagation()}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    rotateAddedImage(i);
-                                  }}
-                                >
-                                  ↻
-                                </button>
-                                <button
-                                  className="image-delete"
-                                  title="Удалить изображение"
-                                  onPointerDown={(e) => e.stopPropagation()}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    remember();
-                                    setAddedImages((v) => v.filter((_, j) => j !== i));
-                                    setSelectedImage(null);
-                                  }}
-                                >
-                                  ×
-                                </button>
-                                <span
-                                  className="resize-handle"
-                                  onPointerDown={(e) => startImageDrag(e, i, 'resize')}
-                                />
-                              </>
-                            )}
-                          </div>
-                        );
-                      })()
-                    : null,
+                {ready &&
+                  addedImages.map((im, i) =>
+                    im.page === pageNo
+                      ? (() => {
+                          const [x, y] = toScreen(im.x + im.w / 2, im.y + im.h / 2);
+                          return (
+                            <div
+                              key={`${pageNo}-${i}`}
+                              className={`image-frame ${selectedImage === i ? 'selected' : ''}`}
+                              style={{
+                                left: x - (im.w * scale) / 2,
+                                top: y - (im.h * scale) / 2,
+                                pointerEvents: tool === 'select' ? 'auto' : 'none',
+                                width: im.w * scale,
+                                height: im.h * scale,
+                                transform: `rotate(${rotation + (im.rotation || 0)}deg)`,
+                              }}
+                              onPointerDown={(e) => startImageDrag(e, i, 'move')}
+                              onPointerMove={moveImageDrag}
+                              onPointerUp={endImageDrag}
+                              onPointerCancel={endImageDrag}
+                            >
+                              <img className="placed-image" src={im.url} />
+                              {selectedImage === i && (
+                                <>
+                                  <span className="image-size">Перетащите для перемещения</span>
+                                  <button
+                                    className="image-rotate"
+                                    title="Повернуть изображение"
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      rotateAddedImage(i);
+                                    }}
+                                  >
+                                    <Icon name="right" />
+                                  </button>
+                                  <button
+                                    className="image-delete"
+                                    title="Удалить изображение"
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      remember();
+                                      setAddedImages((v) => v.filter((_, j) => j !== i));
+                                      setSelectedImage(null);
+                                    }}
+                                  >
+                                    ×
+                                  </button>
+                                  <span
+                                    className="resize-handle"
+                                    onPointerDown={(e) => startImageDrag(e, i, 'resize')}
+                                  />
+                                </>
+                              )}
+                            </div>
+                          );
+                        })()
+                      : null,
+                  )}
+                {ready &&
+                  (tool === 'select' || tool === 'edit') &&
+                  addedTexts.map(
+                    (t, index) =>
+                      t.page === pageNo && (
+                        <button
+                          key={index}
+                          type="button"
+                          className="added-text-hit"
+                          title="Изменить добавленный текст"
+                          onClick={() => editAddedText(t, index)}
+                          style={{
+                            ...place(t.x, t.y, t.size * scale * 0.94),
+                            font: fontCss(t, t.size * scale),
+                          }}
+                        >
+                          {t.text}
+                        </button>
+                      ),
+                  )}
+                {ready && tool === 'text' && newTextPoint && (
+                  <textarea
+                    ref={newInputRef}
+                    className="inline-editor new-text"
+                    aria-label="Новый текст на странице"
+                    value={textValue}
+                    onChange={(e) => setTextValue(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        addText();
+                      }
+                    }}
+                    style={{
+                      ...place(newTextPoint.x, newTextPoint.y, fontSize * scale * 0.94),
+                      font: fontCss(format, fontSize * scale),
+                      color,
+                      textDecoration: format.underline ? 'underline' : 'none',
+                      width: Math.max(
+                        110,
+                        ...textValue
+                          .split('\n')
+                          .map((l) => l.length * fontSize * scale * 0.85 + 15),
+                      ),
+                      height: (textValue.split('\n').length * 1.2 + 0.15) * fontSize * scale,
+                    }}
+                  />
                 )}
-                {editing &&
+                {ready &&
+                  editing &&
                   editing.page === pageNo &&
                   (() => {
-                    const [x, y] = toScreen(editing.x, editing.y);
                     return (
                       <textarea
                         className="inline-editor"
                         style={{
-                          left: x,
-                          top: y - editing.fontSize * scale,
-                          width: Math.max(editing.w * scale, 100),
-                          height: Math.max(editing.h * scale * 1.5, 30),
-                          fontSize: editing.fontSize * scale,
+                          ...inlineBounds(editing),
+                          height:
+                            editing.fontSize *
+                            scale *
+                            (1.2 * editing.text.split('\n').length + 0.1),
+                          font: fontCss(editing, editing.fontSize * scale),
                           color: editing.color,
-                          fontFamily:
-                            editing.fontFamily === 'serif'
-                              ? 'DejaVu Serif, Georgia, serif'
-                              : 'DejaVu Sans, Arial, sans-serif',
-                          fontWeight: editing.bold ? 700 : 400,
-                          fontStyle: editing.italic ? 'italic' : 'normal',
+                          background: editing.backgroundColor,
+                          textDecoration: editing.underline ? 'underline' : 'none',
                         }}
                         ref={editInputRef}
                         value={editing.text}
@@ -1961,7 +2229,6 @@ function Editor() {
                           setEditing((v) => (v ? { ...v, text: e.target.value } : v))
                         }
                         onKeyDown={handleEditKeyDown}
-                        onBlur={() => {}}
                       />
                     );
                   })()}
@@ -1973,8 +2240,8 @@ function Editor() {
       <footer className="status">
         {status}{' '}
         <span style={{ float: 'right' }}>
-          Enter — применить / снять рамку · Esc — отмена · Delete — удалить объект · Ctrl+Z —
-          отменить · Ctrl+S — сохранить
+          Enter — применить / снять рамку · Esc — отмена · Delete — удалить объект · Ctrl+Z / Y —
+          отменить / повторить · Ctrl+S — сохранить
         </span>
       </footer>
     </div>

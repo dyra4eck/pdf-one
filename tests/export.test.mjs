@@ -51,6 +51,7 @@ async function render(page, keys) {
 async function save(changes) {
   return exportPdf({
     bytes: await fixture(),
+    maskedImageKeys: [],
     pdfjs,
     createCanvas: () => createCanvas(1, 1),
     loadFont: (name) => readFile('public/fonts/' + name),
@@ -135,5 +136,52 @@ test('replacement image is drawn above the filtered background', async () => {
     const { pixel } = await render(await doc.getPage(1));
     assert.deepEqual(pixel(25, 75), [0, 255, 0]);
     assert.deepEqual(pixel(45, 55), [0, 0, 255]);
+  });
+});
+
+test('image inside a scaled Form XObject has page coordinates and can be filtered', async () => {
+  const parent = await PDFDocument.create();
+  const [form] = await parent.embedPdf(await fixture(), [0]);
+  parent.addPage([320, 240]).drawPage(form, { x: 40, y: 20, xScale: 1.5, yScale: 1.5 });
+  const doc = await pdfjs.getDocument({ data: await parent.save() }).promise;
+  try {
+    const page = await doc.getPage(1);
+    const before = await render(page, []);
+    const image = before.images[1];
+    assert.deepEqual([image.x, image.y, image.w, image.h], [62.5, 42.5, 60, 60]);
+    assert.deepEqual(before.pixel(90, 170), [255, 0, 0]);
+    assert.deepEqual((await render(page, [imageKey(image)])).pixel(90, 170), [0, 0, 255]);
+  } finally {
+    await doc.destroy();
+  }
+});
+
+test('clockwise rotation of an asymmetric PNG preserves its centre in the saved PDF', async () => {
+  const canvas = createCanvas(40, 20);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = 'red';
+  ctx.fillRect(0, 0, 20, 20);
+  ctx.fillStyle = 'blue';
+  ctx.fillRect(20, 0, 20, 20);
+  const bytes = await save({
+    addedImages: [
+      {
+        page: 1,
+        x: 80,
+        y: 40,
+        w: 40,
+        h: 20,
+        kind: 'png',
+        bytes: canvas.toBuffer('image/png'),
+        url: '',
+        rotation: 90,
+      },
+    ],
+  });
+  await inspect(bytes, async (doc) => {
+    const { pixel } = await render(await doc.getPage(1));
+    assert.deepEqual(pixel(100, 40), [255, 0, 0]);
+    assert.deepEqual(pixel(100, 60), [0, 0, 255]);
+    assert.deepEqual(pixel(85, 50), [255, 255, 255]);
   });
 });

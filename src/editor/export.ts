@@ -1,9 +1,19 @@
-import { PDFDocument, degrees, rgb, type PDFFont } from 'pdf-lib';
+import { mask } from './typography.js';
+import {
+  pushGraphicsState,
+  popGraphicsState,
+  concatTransformationMatrix,
+  PDFDocument,
+  degrees,
+  rgb,
+  type PDFFont,
+} from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import { renderFiltered } from './images.js';
 import type { AddedImage, AddedText, Stroke, TextEdit } from './types';
 
 type ExportOptions = {
+  fontOptions?: { standardFontDataUrl: string; useSystemFonts: boolean };
   bytes: Uint8Array;
   maskedImageKeys: string[];
   highlights: Array<{ page: number; x: number; y: number; w: number; h: number }>;
@@ -26,6 +36,7 @@ const hex = (s: string) => {
 
 export async function exportPdf({
   bytes,
+  fontOptions,
   maskedImageKeys,
   highlights,
   addedTexts,
@@ -38,10 +49,8 @@ export async function exportPdf({
 }: ExportOptions) {
   const d = await PDFDocument.load(bytes);
   d.registerFontkit(fontkit);
-  const fontData = await loadFont('DejaVuSans.ttf');
-  const font = await d.embedFont(fontData, { subset: true });
   const editFontCache = new Map<string, PDFFont>();
-  async function fontForEdit(ed: TextEdit) {
+  async function fontForEdit(ed: TextEdit | AddedText) {
     const family = ed.fontFamily === 'serif' ? 'DejaVuSerif' : 'DejaVuSans';
     const style = ed.bold ? (ed.italic ? 'BoldItalic' : 'Bold') : ed.italic ? 'Italic' : '';
     const key = family + style;
@@ -72,7 +81,7 @@ export async function exportPdf({
 
   // Draw the filtered page first so the opaque raster cannot hide new annotations.
   if (maskedImageKeys.length) {
-    const sourceDoc = await pdfjs.getDocument({ data: bytes.slice() }).promise;
+    const sourceDoc = await pdfjs.getDocument({ ...fontOptions, data: bytes.slice() }).promise;
     try {
       for (const pg of new Set(maskedImageKeys.map((key) => Number(key.split(':')[0])))) {
         const page = await sourceDoc.getPage(pg);
@@ -105,10 +114,31 @@ export async function exportPdf({
       borderWidth: 0,
     });
   }
-  for (const t of addedTexts) {
-    const p = d.getPage(t.page - 1);
-    p.drawText(t.text, { x: t.x, y: t.y, size: t.size, font, color: hex(t.color) });
+  async function write(row: TextEdit | AddedText) {
+    const p = d.getPage(row.page - 1);
+    const font = await fontForEdit(row);
+    const size = 'size' in row ? row.size : row.fontSize;
+    for (const [index, line] of row.text.split('\n').entries()) {
+      if (!line) continue;
+      const width = font.widthOfTextAtSize(line, size);
+      const ratio = 'w' in row && width > row.w ? row.w / width : 1;
+      p.pushOperators(
+        pushGraphicsState(),
+        concatTransformationMatrix(ratio, 0, 0, 1, row.x, row.y - index * size * 1.2),
+      );
+      p.drawText(line, { x: 0, y: 0, font, size, color: hex(row.color) });
+      if (row.underline)
+        p.drawRectangle({
+          x: 0,
+          y: -size * 0.1 - Math.max(0.5, size * 0.055),
+          width,
+          height: Math.max(0.5, size * 0.055),
+          color: hex(row.color),
+        });
+      p.pushOperators(popGraphicsState());
+    }
   }
+  for (const t of addedTexts) await write(t);
   for (const s of strokes) {
     if (s.points.length < 2) continue;
     const p = d.getPage(s.page - 1);
@@ -124,23 +154,20 @@ export async function exportPdf({
   for (const im of addedImages) {
     const p = d.getPage(im.page - 1);
     const embedded = im.kind === 'png' ? await d.embedPng(im.bytes) : await d.embedJpg(im.bytes);
+    const angle = -(im.rotation || 0);
+    const rad = (angle * Math.PI) / 180;
     p.drawImage(embedded, {
-      x: im.x,
-      y: im.y,
+      x: im.x + (im.w - im.w * Math.cos(rad) + im.h * Math.sin(rad)) / 2,
+      y: im.y + (im.h - im.w * Math.sin(rad) - im.h * Math.cos(rad)) / 2,
       width: im.w,
       height: im.h,
-      rotate: degrees(im.rotation || 0),
+      rotate: degrees(angle),
     });
   }
-  // Text replacement: expand the white mask beyond the original glyph bounds to prevent letter fragments from showing through.
-  // This is a visual replacement layer; it does not rewrite the PDF's original text object.
+  // Keep the original bounds even when the replacement font size changes.
   for (const ed of edits) {
     const p = d.getPage(ed.page - 1);
-    const pad = Math.max(1.2, ed.fontSize * 0.1);
-    const maskX = ed.x - pad,
-      maskY = ed.y - ed.fontSize * 0.38,
-      maskW = ed.w + pad * 2,
-      maskH = ed.fontSize * 1.4;
+    const { x: maskX, y: maskY, width: maskW, height: maskH } = mask(ed);
     p.drawRectangle({
       x: maskX,
       y: maskY,
@@ -163,18 +190,7 @@ export async function exportPdf({
         thickness: 0.65,
         color: rgb(0.12, 0.12, 0.12),
       });
-    if (ed.text.trim()) {
-      const editFont = await fontForEdit(ed);
-      const measured = editFont.widthOfTextAtSize(ed.text, ed.fontSize);
-      const fittedSize = measured > ed.w ? ed.fontSize * (ed.w / measured) : ed.fontSize;
-      p.drawText(ed.text, {
-        x: ed.x,
-        y: ed.y,
-        size: fittedSize,
-        font: editFont,
-        color: hex(ed.color || '#141414'),
-      });
-    }
+    if (ed.text.trim()) await write(ed);
   }
   return d.save();
 }

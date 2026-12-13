@@ -20,13 +20,20 @@ export async function findPageImages(page: PDFPageProxy, OPS: typeof import('pdf
   const stack: number[][] = [];
   const found: DetectedImage[] = [];
   for (let i = 0; i < ops.fnArray.length; i++) {
+    if (ops.fnArray[i] === OPS.paintFormXObjectBegin || ops.fnArray[i] === OPS.beginGroup) {
+      stack.push(ctm.slice());
+      const args = ops.argsArray[i]?.[0];
+      const matrix = ops.fnArray[i] === OPS.beginGroup ? args?.matrix : args;
+      if (matrix?.length === 6) ctm = multiplyMatrix(ctm, matrix);
+      continue;
+    }
     const fn = ops.fnArray[i],
       a = ops.argsArray[i] || [];
     if (fn === OPS.save) {
       stack.push(ctm.slice());
       continue;
     }
-    if (fn === OPS.restore) {
+    if (fn === OPS.restore || fn === OPS.paintFormXObjectEnd || fn === OPS.endGroup) {
       ctm = stack.pop() || [1, 0, 0, 1, 0, 0];
       continue;
     }
@@ -46,7 +53,7 @@ export async function findPageImages(page: PDFPageProxy, OPS: typeof import('pdf
         y = Math.min(...ys),
         w = Math.max(...xs) - x,
         h = Math.max(...ys) - y;
-      if (w > 2 && h > 2)
+      if (w > 0 && h > 0)
         found.push({ page: n, index: found.length, operatorIndex: i, x, y, w, h });
     }
   }

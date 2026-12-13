@@ -14,7 +14,7 @@ commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(
 output = Path("artifacts") / f"pdf-one-{version}-{commit[:8]}.zip"
 output.parent.mkdir(exist_ok=True)
 required = {"manifest.json", "popup.html", "editor.html", "fonts/DEJAVU-FONT-LICENSE.txt"}
-allowed = re.compile(r"assets/[\w-]+(?:\.[\w-]+)*\.(?:js|mjs|css)|fonts/DejaVu[\w-]+\.ttf")
+allowed = re.compile(r"standard_fonts/(?:LICENSE_FOXIT|LICENSE_LIBERATION|Foxit[A-Za-z]+\.pfb|LiberationSans-[A-Za-z]+\.ttf)|assets/[\w-]+(?:\.[\w-]+)*\.(?:js|mjs|css)|fonts/DejaVu[\w-]+\.ttf")
 files = {}
 for path in sorted(dist.rglob("*")):
     name = path.relative_to(dist).as_posix()
