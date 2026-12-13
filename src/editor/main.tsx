@@ -2,8 +2,9 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import * as pdfjs from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { PDFDocument, rgb, degrees, type PDFPage } from 'pdf-lib';
-import fontkit from '@pdf-lib/fontkit';
+import { PDFDocument, degrees } from 'pdf-lib';
+import { imageKey, renderFiltered } from './images';
+import { exportPdf } from './export';
 import '../styles/shared.css';
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
@@ -20,15 +21,6 @@ import type {
 } from './types';
 import { detectRules } from './tableRules';
 const clamp = (n: number, a: number, b: number) => Math.max(a, Math.min(b, n));
-const hex = (s: string) => {
-  const n = s.replace('#', '');
-  return rgb(
-    parseInt(n.slice(0, 2), 16) / 255,
-    parseInt(n.slice(2, 4), 16) / 255,
-    parseInt(n.slice(4, 6), 16) / 255,
-  );
-};
-
 function Editor() {
   const [theme, setTheme] = React.useState<'dark' | 'light'>(
     () => (localStorage.getItem('pdfone-theme') as 'dark' | 'light') || 'dark',
@@ -37,63 +29,6 @@ function Editor() {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem('pdfone-theme', theme);
   }, [theme]);
-  function multiplyMatrix(m: number[], n: number[]) {
-    return [
-      m[0] * n[0] + m[2] * n[1],
-      m[1] * n[0] + m[3] * n[1],
-      m[0] * n[2] + m[2] * n[3],
-      m[1] * n[2] + m[3] * n[3],
-      m[0] * n[4] + m[2] * n[5] + m[4],
-      m[1] * n[4] + m[3] * n[5] + m[5],
-    ];
-  }
-  async function findPageImages(page: any, n: number): Promise<DetectedImage[]> {
-    try {
-      const ops = await page.getOperatorList();
-      const OPS = (pdfjs as any).OPS;
-      let ctm = [1, 0, 0, 1, 0, 0];
-      const stack: number[][] = [];
-      const found: DetectedImage[] = [];
-      for (let i = 0; i < ops.fnArray.length; i++) {
-        const fn = ops.fnArray[i],
-          a = ops.argsArray[i] || [];
-        if (fn === OPS.save) {
-          stack.push(ctm.slice());
-          continue;
-        }
-        if (fn === OPS.restore) {
-          ctm = stack.pop() || [1, 0, 0, 1, 0, 0];
-          continue;
-        }
-        if (fn === OPS.transform && a.length >= 6) {
-          ctm = multiplyMatrix(ctm, a);
-          continue;
-        }
-        if (
-          fn === OPS.paintImageXObject ||
-          fn === OPS.paintJpegXObject ||
-          fn === OPS.paintImageMaskXObject ||
-          fn === OPS.paintInlineImageXObject
-        ) {
-          const [aa, bb, cc, dd, ee, ff] = ctm;
-          const xs = [ee, ee + aa, ee + cc, ee + aa + cc],
-            ys = [ff, ff + bb, ff + dd, ff + bb + dd];
-          const x = Math.min(...xs),
-            y = Math.min(...ys),
-            w = Math.max(...xs) - x,
-            h = Math.max(...ys) - y;
-          if (w > 2 && h > 2)
-            found.push({ page: n, index: found.length, operatorIndex: i, x, y, w, h });
-        }
-      }
-      setDetectedImages((v) => [...v.filter((im) => im.page !== n), ...found]);
-      return found;
-    } catch (err) {
-      console.warn('Не удалось определить встроенные изображения', err);
-      setDetectedImages((v) => v.filter((im) => im.page !== n));
-      return [];
-    }
-  }
   const [pdf, setPdf] = React.useState<PdfState | null>(null),
     [pageNo, setPageNo] = React.useState(1),
     [pageCount, setPageCount] = React.useState(0),
@@ -179,7 +114,7 @@ function Editor() {
           const c = document.createElement('canvas');
           c.width = Math.ceil(vp.width);
           c.height = Math.ceil(vp.height);
-          await page.render({ canvasContext: c.getContext('2d')!, viewport: vp }).promise;
+          await page.render({ canvas: c, viewport: vp }).promise;
           urls.push(c.toDataURL('image/jpeg', 0.72));
         }
         if (!cancelled) setThumbUrls(urls.map((url, i) => thumbOverridesRef.current[i] || url));
@@ -215,34 +150,35 @@ function Editor() {
   function toScreen(x: number, y: number) {
     return viewportRef.current.convertToViewportPoint(x, y);
   }
-  async function renderPage(state: PdfState, n: number) {
+  const renderSequence = React.useRef(0);
+  async function renderPage(state: PdfState, n: number, keys = maskedImageKeys) {
+    const sequence = ++renderSequence.current;
     const task = pdfjs.getDocument({ data: state.bytes.slice() });
     const doc = await task.promise;
     try {
       const page = await doc.getPage(n);
       const vp = page.getViewport({ scale, rotation: page.rotate });
-      viewportRef.current = vp;
+      if (sequence !== renderSequence.current) return;
+      // Concurrent renders must never share the visible canvas.
+      const buffer = document.createElement('canvas');
+      buffer.width = Math.ceil(vp.width);
+      buffer.height = Math.ceil(vp.height);
+      const images = await renderFiltered(page, buffer, vp, keys, pdfjs.OPS);
+      const tc = await page.getTextContent();
       const c = pageCanvas.current;
-      if (!c) return;
-      c.width = Math.floor(vp.width);
-      c.height = Math.floor(vp.height);
+      if (!c || sequence !== renderSequence.current) return;
+      viewportRef.current = vp;
+      c.width = buffer.width;
+      c.height = buffer.height;
       c.style.width = `${vp.width}px`;
       c.style.height = `${vp.height}px`;
-      const images = await findPageImages(page, n);
-      const removed = new Set(
-        images
-          .filter((im) => maskedImageKeys.includes(`${n}:${im.index}`))
-          .map((im) => im.operatorIndex),
-      );
-      await page.render({
-        canvasContext: c.getContext('2d')!,
-        viewport: vp,
-        operationsFilter: (index: number) => !removed.has(index),
-      } as any).promise;
-      const tc = await page.getTextContent();
-      const styles = (tc as any).styles || {};
-      textItemsRef.current = (tc.items as any[])
-        .filter((x) => typeof x.str === 'string' && x.str.trim())
+      c.getContext('2d')!.drawImage(buffer, 0, 0);
+      buffer.width = buffer.height = 1;
+      setDetectedImages((v) => [...v.filter((im) => im.page !== n), ...images]);
+      const styles = tc.styles;
+      textItemsRef.current = tc.items
+        .filter((x) => 'str' in x)
+        .filter((x) => x.str.trim())
         .map((x) => {
           const name = String(x.fontName || '');
           const style = styles[x.fontName] || {};
@@ -414,11 +350,13 @@ function Editor() {
     try {
       const state = { bytes: bytes.slice(), name };
       const d = await pdfjs.getDocument({ data: bytes.slice() }).promise;
+      const count = d.numPages;
+      await d.destroy();
       setPdf(state);
-      setPageCount(d.numPages);
+      setPageCount(count);
       setPageNo(1);
       setRangeStart(1);
-      setRangeEnd(d.numPages);
+      setRangeEnd(count);
       setStrokes([]);
       setHighlights([]);
       setAddedTexts([]);
@@ -431,9 +369,9 @@ function Editor() {
       setUndoStack([]);
       setEditing(null);
       setNewTextPoint(null);
-      setStatus(`${name} · ${d.numPages} страниц`);
+      setStatus(`${name} · ${count} страниц`);
       await new Promise((r) => requestAnimationFrame(() => r(null)));
-      await renderPage(state, 1);
+      await renderPage(state, 1, []);
     } catch (e) {
       console.error(e);
       setStatus('Не удалось открыть PDF. Возможно, он повреждён или защищён паролем.');
@@ -476,8 +414,8 @@ function Editor() {
         y = source.y;
         w = source.w;
         h = source.h;
-        const keys = imageKeysForTarget(source);
-        setMaskedImageKeys((v) => Array.from(new Set([...v, ...keys])));
+        const key = imageKey(source);
+        setMaskedImageKeys((v) => Array.from(new Set([...v, key])));
       }
     }
     const im = {
@@ -498,24 +436,6 @@ function Editor() {
     setTool('select');
     setStatus('Изображение добавлено. Его можно перемещать и менять размер.');
   }
-  function imageKeysForTarget(target: DetectedImage): string[] {
-    const samePage = detectedImages.filter((im) => im.page === target.page);
-    return samePage
-      .filter((im) => {
-        const ix = Math.max(
-          0,
-          Math.min(im.x + im.w, target.x + target.w) - Math.max(im.x, target.x),
-        );
-        const iy = Math.max(
-          0,
-          Math.min(im.y + im.h, target.y + target.h) - Math.max(im.y, target.y),
-        );
-        const intersection = ix * iy;
-        const smaller = Math.min(im.w * im.h, target.w * target.h);
-        return im.index === target.index || (smaller > 0 && intersection / smaller > 0.92);
-      })
-      .map((im) => `${im.page}:${im.index}`);
-  }
   function deleteDetectedImage() {
     if (selectedDetectedImage === null) return;
     const target = detectedImages.find(
@@ -527,16 +447,12 @@ function Editor() {
       );
       return;
     }
-    const keys = imageKeysForTarget(target);
-    if (!keys.length) {
-      setStatus('Не удалось определить операции изображения.');
-      return;
-    }
+    const key = imageKey(target);
     remember();
-    setMaskedImageKeys((v) => Array.from(new Set([...v, ...keys])));
+    setMaskedImageKeys((v) => Array.from(new Set([...v, key])));
     setSelectedDetectedImage(null);
     setStatus(
-      'Изображение и связанные с ним слои прозрачности удаляются из предпросмотра. Остальное содержимое страницы сохраняется.',
+      'Выбранное изображение скрыто. При экспорте страница будет перекрыта растровой копией.',
     );
   }
   function replaceDetectedImage() {
@@ -962,9 +878,9 @@ function Editor() {
           );
           if (target) {
             remember();
-            setMaskedImageKeys((v) => Array.from(new Set([...v, ...imageKeysForTarget(target)])));
+            setMaskedImageKeys((v) => Array.from(new Set([...v, imageKey(target)])));
             setSelectedDetectedImage(null);
-            setStatus('Изображение и связанные слои прозрачности удалены из предпросмотра.');
+            setStatus('Выбранное изображение скрыто в предпросмотре.');
           }
           return;
         }
@@ -978,6 +894,7 @@ function Editor() {
     undoStack,
     selectedImage,
     selectedDetectedImage,
+    detectedImages,
     editing,
     pageNo,
     strokes,
@@ -990,172 +907,19 @@ function Editor() {
     if (!pdf) return;
     setBusy(true);
     try {
-      const d = await PDFDocument.load(pdf.bytes);
-      d.registerFontkit(fontkit);
-      const fontData = await (
-        await fetch(chrome.runtime.getURL('fonts/DejaVuSans.ttf'))
-      ).arrayBuffer();
-      const font = await d.embedFont(fontData, { subset: true });
-      const editFontCache = new Map<string, any>();
-      async function fontForEdit(ed: TextEdit) {
-        const family = ed.fontFamily === 'serif' ? 'DejaVuSerif' : 'DejaVuSans';
-        const style = ed.bold ? (ed.italic ? 'BoldItalic' : 'Bold') : ed.italic ? 'Italic' : '';
-        const key = family + style;
-        const fileName =
-          ed.fontFamily === 'serif'
-            ? (
-                {
-                  '': 'DejaVuSerif.ttf',
-                  Bold: 'DejaVuSerif-Bold.ttf',
-                  Italic: 'DejaVuSerif-Italic.ttf',
-                  BoldItalic: 'DejaVuSerif-BoldItalic.ttf',
-                } as Record<string, string>
-              )[style]
-            : (
-                {
-                  '': 'DejaVuSans.ttf',
-                  Bold: 'DejaVuSans-Bold.ttf',
-                  Italic: 'DejaVuSans-Oblique.ttf',
-                  BoldItalic: 'DejaVuSans-BoldOblique.ttf',
-                } as Record<string, string>
-              )[style];
-        if (!editFontCache.has(key)) {
-          const file = `fonts/${fileName}`;
-          const data = await (await fetch(chrome.runtime.getURL(file))).arrayBuffer();
-          editFontCache.set(key, await d.embedFont(data, { subset: true }));
-        }
-        return editFontCache.get(key);
-      }
-      for (const h of highlights) {
-        const p = d.getPage(h.page - 1);
-        p.drawRectangle({
-          x: h.x,
-          y: h.y,
-          width: h.w,
-          height: h.h,
-          color: rgb(1, 0.86, 0.18),
-          opacity: 0.32,
-          borderWidth: 0,
-        });
-      }
-      for (const t of addedTexts) {
-        const p = d.getPage(t.page - 1);
-        p.drawText(t.text, { x: t.x, y: t.y, size: t.size, font, color: hex(t.color) });
-      }
-      for (const s of strokes) {
-        if (s.points.length < 2) continue;
-        const p = d.getPage(s.page - 1);
-        for (let i = 1; i < s.points.length; i++)
-          p.drawLine({
-            start: s.points[i - 1],
-            end: s.points[i],
-            thickness: s.width,
-            color: hex(s.color),
-            opacity: s.opacity ?? 1,
-          });
-      }
-      if (maskedImageKeys.length) {
-        const sourceDoc = await pdfjs.getDocument({ data: pdf.bytes.slice() }).promise;
-        try {
-          const pagesToFlatten = Array.from(
-            new Set(maskedImageKeys.map((k) => Number(k.split(':')[0]))),
-          );
-          for (const pg of pagesToFlatten) {
-            const removed = new Set(
-              detectedImages
-                .filter((im) => im.page === pg && maskedImageKeys.includes(`${pg}:${im.index}`))
-                .map((im) => im.operatorIndex),
-            );
-            if (!removed.size)
-              throw new Error(`Не удалось сопоставить удаляемое изображение на странице ${pg}.`);
-            const sourcePage = await sourceDoc.getPage(pg);
-            const viewport = sourcePage.getViewport({ scale: 3, rotation: 0 });
-            const raster = document.createElement('canvas');
-            raster.width = Math.ceil(viewport.width);
-            raster.height = Math.ceil(viewport.height);
-            await sourcePage.render({
-              canvasContext: raster.getContext('2d')!,
-              viewport,
-              operationsFilter: (index: number) => !removed.has(index),
-            } as any).promise;
-            const encoded = raster.toDataURL('image/png').split(',')[1];
-            const rasterBytes = Uint8Array.from(atob(encoded), (ch) => ch.charCodeAt(0));
-            const embedded = await d.embedPng(rasterBytes);
-            const target = d.getPage(pg - 1);
-            const size = target.getSize();
-            target.drawRectangle({
-              x: 0,
-              y: 0,
-              width: size.width,
-              height: size.height,
-              color: rgb(1, 1, 1),
-              borderWidth: 0,
-            });
-            target.drawImage(embedded, { x: 0, y: 0, width: size.width, height: size.height });
-            raster.width = 1;
-            raster.height = 1;
-          }
-        } finally {
-          await sourceDoc.destroy();
-        }
-      }
-      for (const im of addedImages) {
-        const p = d.getPage(im.page - 1);
-        const embedded =
-          im.kind === 'png' ? await d.embedPng(im.bytes) : await d.embedJpg(im.bytes);
-        p.drawImage(embedded, {
-          x: im.x,
-          y: im.y,
-          width: im.w,
-          height: im.h,
-          rotate: degrees(im.rotation || 0),
-        });
-      }
-      // Text replacement: expand the white mask beyond the original glyph bounds to prevent letter fragments from showing through.
-      // This is a visual replacement layer; it does not rewrite the PDF's original text object.
-      for (const ed of editsToSaveRef.current) {
-        const p = d.getPage(ed.page - 1);
-        const pad = Math.max(1.2, ed.fontSize * 0.1);
-        const maskX = ed.x - pad,
-          maskY = ed.y - ed.fontSize * 0.38,
-          maskW = ed.w + pad * 2,
-          maskH = ed.fontSize * 1.4;
-        p.drawRectangle({
-          x: maskX,
-          y: maskY,
-          width: maskW,
-          height: maskH,
-          color: hex(ed.backgroundColor || '#ffffff'),
-          borderWidth: 0,
-        });
-        for (const y of ed.horizontalRules || [])
-          p.drawLine({
-            start: { x: maskX, y },
-            end: { x: maskX + maskW, y },
-            thickness: 0.65,
-            color: rgb(0.12, 0.12, 0.12),
-          });
-        for (const x of ed.verticalRules || [])
-          p.drawLine({
-            start: { x, y: maskY },
-            end: { x, y: maskY + maskH },
-            thickness: 0.65,
-            color: rgb(0.12, 0.12, 0.12),
-          });
-        if (ed.text.trim()) {
-          const editFont = await fontForEdit(ed);
-          const measured = editFont.widthOfTextAtSize(ed.text, ed.fontSize);
-          const fittedSize = measured > ed.w ? ed.fontSize * (ed.w / measured) : ed.fontSize;
-          p.drawText(ed.text, {
-            x: ed.x,
-            y: ed.y,
-            size: fittedSize,
-            font: editFont,
-            color: hex(ed.color || '#141414'),
-          });
-        }
-      }
-      const out = await d.save();
+      const out = await exportPdf({
+        bytes: pdf.bytes,
+        maskedImageKeys,
+        highlights,
+        addedTexts,
+        strokes,
+        addedImages,
+        edits: editsToSaveRef.current,
+        pdfjs,
+        createCanvas: () => document.createElement('canvas'),
+        loadFont: async (name) =>
+          (await fetch(chrome.runtime.getURL('fonts/' + name))).arrayBuffer(),
+      });
       const blob = new Blob([out], { type: 'application/pdf' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -2071,7 +1835,12 @@ function Editor() {
                       <button
                         key={`det-${im.index}`}
                         className={`detected-image-hit ${selectedDetectedImage === im.index ? 'selected' : ''}`}
-                        style={{ left: x, top: y, width: x2 - x, height: y2 - y }}
+                        style={{
+                          left: Math.min(x, x2),
+                          top: Math.min(y, y2),
+                          width: Math.abs(x2 - x),
+                          height: Math.abs(y2 - y),
+                        }}
                         title="Выбрать встроенное изображение"
                         onClick={() => {
                           setSelectedDetectedImage(im.index);

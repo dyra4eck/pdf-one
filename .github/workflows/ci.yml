@@ -34,16 +34,7 @@ jobs:
       - run: bash scripts/verify.sh
 
       - name: Check PDF.js image removal
-        run: |
-          status=0
-          node scripts/probe-image-filter.mjs || status=$?
-          if [ "$status" -eq 2 ]; then
-            message="PDF.js ignored the image filter. Image removal is unreliable. Test build only."
-            echo "::warning::$message"
-            echo "⚠️ $message" >> "$GITHUB_STEP_SUMMARY"
-          else
-            exit "$status"
-          fi
+        run: node scripts/probe-image-filter.mjs
 
       - name: Package extension
         id: package

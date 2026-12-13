@@ -18,9 +18,10 @@ try {
   const index = (await page.getOperatorList()).fnArray.indexOf(OPS.paintImageXObject);
   assert.ok(index >= 0, 'Image operator missing from test fixture');
   let calls = 0;
-  const canvasContext = createCanvas(40, 40).getContext('2d');
+  const canvas = createCanvas(40, 40);
+  const canvasContext = canvas.getContext('2d');
   await page.render({
-    canvasContext,
+    canvas,
     viewport: page.getViewport({ scale: 1 }),
     operationsFilter: i => {
       calls++;
@@ -29,14 +30,8 @@ try {
   }).promise;
   const rgba = [...canvasContext.getImageData(20, 20, 1, 1).data];
   console.log({ index, calls, rgba });
-  // Only the known PDF.js failure gets a distinct status for CI.
-  if (calls === 0 && rgba.join(',') === '255,0,0,255') {
-    console.error('PDF.js ignored operationsFilter and retained the red image');
-    process.exitCode = 2;
-  } else {
-    assert.ok(calls > 0, 'Expected PDF.js to call operationsFilter');
-    assert.deepEqual(rgba, [255, 255, 255, 255], 'Expected white background after image removal');
-  }
+  assert.ok(calls > 0, 'Expected PDF.js to call operationsFilter');
+  assert.deepEqual(rgba, [255, 255, 255, 255], 'Expected white background after image removal');
 } finally {
   await doc.destroy();
 }
