@@ -1,0 +1,60 @@
+export type Pt = { x: number; y: number };
+export type Stroke = { page: number; points: Pt[]; color: string; width: number; opacity?: number };
+export type TextEdit = {
+  page: number;
+  index: number;
+  oldText: string;
+  text: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  fontSize: number;
+  color: string;
+  backgroundColor?: string;
+  fontFamily: 'serif' | 'sans-serif';
+  bold: boolean;
+  italic: boolean;
+  horizontalRules?: number[];
+  verticalRules?: number[];
+};
+export type AddedText = {
+  page: number;
+  text: string;
+  x: number;
+  y: number;
+  size: number;
+  color: string;
+};
+export type AddedImage = {
+  page: number;
+  bytes: Uint8Array;
+  kind: 'png' | 'jpg';
+  url: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  rotation?: number;
+};
+export type DetectedImage = {
+  page: number;
+  index: number;
+  operatorIndex: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+};
+export type PdfState = { bytes: Uint8Array; name: string };
+export type TextItem = {
+  str: string;
+  transform: number[];
+  width: number;
+  height: number;
+  fontName: string;
+  fontFamily: 'serif' | 'sans-serif';
+  bold: boolean;
+  italic: boolean;
+};
+export type Tool = 'select' | 'text' | 'edit' | 'draw' | 'highlight' | 'image' | 'signature';

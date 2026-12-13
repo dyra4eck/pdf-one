@@ -1,0 +1,27 @@
+# npm and local caches
+node_modules/
+.npm/
+.vite/
+*.tsbuildinfo
+*.log
+
+# Build, packaging and test output
+dist/
+artifacts/
+coverage/
+*.zip
+*.crx
+*.pem
+
+# Local documents and environment
+*.pdf
+!tests/fixtures/**/*.pdf
+.env
+.env.*
+!.env.example
+
+# Editor and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
