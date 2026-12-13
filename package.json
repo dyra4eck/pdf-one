@@ -1,9 +1,12 @@
 {
   "name": "pdf-one-2",
   "private": true,
-  "version": "2.5.3",
+  "version": "2.5.4",
   "type": "module",
   "scripts": {
+    "sync:version": "node scripts/version.mjs --sync",
+    "version": "npm run sync:version",
+    "prebuild": "node scripts/version.mjs",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "test:e2e": "playwright test"

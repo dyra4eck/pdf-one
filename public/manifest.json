@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
-  "name": "PDF.ONE 2.0 — редактор PDF",
-  "version": "2.5.3",
+  "name": "PDF.ONE — редактор PDF",
+  "version": "2.5.4",
   "description": "Редактор PDF с текстом, изображениями, рисованием и локальной обработкой документов.",
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Открыть PDF.ONE 2.0"
+    "default_title": "Открыть PDF.ONE"
   },
   "permissions": [
     "activeTab",

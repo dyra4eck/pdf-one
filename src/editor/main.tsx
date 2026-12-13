@@ -1233,7 +1233,7 @@ function Editor() {
           <span className="brand-mark">P</span>
           <div>
             <b>PDF.ONE</b>
-            <small>Редактор PDF · 2.0</small>
+            <small>Редактор PDF · {chrome.runtime.getManifest().version}</small>
           </div>
         </div>
         <div className="top-actions">

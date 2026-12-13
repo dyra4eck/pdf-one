@@ -28,10 +28,13 @@ async function openEditor(context) {
   expect(id).toMatch(/^[a-p]{32}$/);
   const origin = 'chrome-extension://' + id;
   await popup.goto(origin + '/popup.html');
+  const { version } = JSON.parse(await readFile('package.json', 'utf8'));
+  await expect(popup.locator('.brand small')).toHaveText('Версия ' + version);
   const opened = context.waitForEvent('page');
   await popup.getByRole('button', { name: 'Открыть PDF с компьютера' }).click();
   const editor = await opened;
   await expect(editor).toHaveURL(origin + '/editor.html');
+  await expect(editor.locator('.brand small')).toHaveText('Редактор PDF · ' + version);
   return editor;
 }
 

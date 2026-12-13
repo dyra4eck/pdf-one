@@ -24,7 +24,7 @@ function Popup() {
         <span className="brand-mark">P</span>
         <div>
           <b>PDF.ONE</b>
-          <small>Версия 2.0</small>
+          <small>Версия {chrome.runtime.getManifest().version}</small>
         </div>
       </div>
       <button className="primary" onClick={openLocal}>
